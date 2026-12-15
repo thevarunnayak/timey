@@ -1,0 +1,52 @@
+name: Windows Test Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 Installers
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm tauri build --target x86_64-pc-windows-msvc
+
+      - name: Collect Windows Installers
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          BUNDLE_DIR="src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
+          mkdir -p windows-test-assets
+
+          EXE=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -name "*.exe" | head -n1)
+          MSI=$(find "$BUNDLE_DIR/msi" -maxdepth 1 -name "*.msi" | head -n1)
+          test -n "$EXE" && test -s "$EXE"
+          test -n "$MSI" && test -s "$MSI"
+
+          cp "$EXE" "windows-test-assets/Timey-${VERSION}-Windows-x64-Setup.exe"
+          cp "$MSI" "windows-test-assets/Timey-${VERSION}-Windows-x64.msi"
+          ls -lh windows-test-assets
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-test-installers
+          path: windows-test-assets/*
+          if-no-files-found: error
