@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Runtime, State};
 
 use crate::alarm::validate_and_import_audio;
 use crate::error::AppResult;
@@ -77,8 +77,8 @@ pub fn get_app_metadata() -> AppMetadata {
 }
 
 #[tauri::command]
-pub fn update_settings(
-    app: AppHandle,
+pub fn update_settings<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> AppResult<PersistedAppData> {
@@ -86,8 +86,8 @@ pub fn update_settings(
 }
 
 #[tauri::command]
-pub fn upsert_profile(
-    app: AppHandle,
+pub fn upsert_profile<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     profile: TimerProfile,
 ) -> AppResult<PersistedAppData> {
@@ -95,8 +95,8 @@ pub fn upsert_profile(
 }
 
 #[tauri::command]
-pub fn delete_profile(
-    app: AppHandle,
+pub fn delete_profile<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> AppResult<PersistedAppData> {
@@ -104,8 +104,8 @@ pub fn delete_profile(
 }
 
 #[tauri::command]
-pub fn switch_profile(
-    app: AppHandle,
+pub fn switch_profile<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     profile_id: String,
     force: bool,
@@ -114,8 +114,8 @@ pub fn switch_profile(
 }
 
 #[tauri::command]
-pub fn apply_quick_duration(
-    app: AppHandle,
+pub fn apply_quick_duration<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     interval_seconds: u32,
 ) -> AppResult<SwitchProfileResult> {
@@ -135,16 +135,16 @@ pub fn stop_sound_preview(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn toggle_sound_muted(
-    app: AppHandle,
+pub fn toggle_sound_muted<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
 ) -> AppResult<PersistedAppData> {
     state.toggle_sound_muted(&app)
 }
 
 #[tauri::command]
-pub fn import_custom_sound(
-    app: AppHandle,
+pub fn import_custom_sound<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     source_path: String,
 ) -> AppResult<CustomSound> {
@@ -155,8 +155,8 @@ pub fn import_custom_sound(
 }
 
 #[tauri::command]
-pub fn delete_custom_sound(
-    app: AppHandle,
+pub fn delete_custom_sound<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     sound_id: String,
 ) -> AppResult<PersistedAppData> {
@@ -164,16 +164,16 @@ pub fn delete_custom_sound(
 }
 
 #[tauri::command]
-pub fn reset_to_defaults(
-    app: AppHandle,
+pub fn reset_to_defaults<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
 ) -> AppResult<PersistedAppData> {
     state.reset_to_defaults(&app)
 }
 
 #[tauri::command]
-pub fn toggle_floating_window(
-    app: AppHandle,
+pub fn toggle_floating_window<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     visible: Option<bool>,
 ) -> AppResult<bool> {
@@ -181,7 +181,11 @@ pub fn toggle_floating_window(
 }
 
 #[tauri::command]
-pub fn set_floating_always_on_top(app: AppHandle, state: State<'_, AppState>, always_on_top: bool) {
+pub fn set_floating_always_on_top<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    always_on_top: bool,
+) {
     let data = state.get_app_data();
     apply_floating_config(
         &app,
@@ -192,7 +196,11 @@ pub fn set_floating_always_on_top(app: AppHandle, state: State<'_, AppState>, al
 }
 
 #[tauri::command]
-pub fn set_floating_size(app: AppHandle, state: State<'_, AppState>, size: FloatingSize) {
+pub fn set_floating_size<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    size: FloatingSize,
+) {
     let data = state.get_app_data();
     apply_floating_config(
         &app,
@@ -203,11 +211,11 @@ pub fn set_floating_size(app: AppHandle, state: State<'_, AppState>, size: Float
 }
 
 #[tauri::command]
-pub fn show_main_window(app: AppHandle) {
+pub fn show_main_window<R: Runtime>(app: AppHandle<R>) {
     show_main_win(&app);
 }
 
 #[tauri::command]
-pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
+pub fn quit_app<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) {
     state.shutdown_and_exit(&app);
 }

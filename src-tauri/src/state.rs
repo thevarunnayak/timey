@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::alarm::AudioEngine;
 use crate::error::{AppError, AppResult};
@@ -26,11 +26,11 @@ pub struct AppState {
     pub is_quitting: AtomicBool,
 }
 
-struct TauriEffectHandler {
-    app: AppHandle,
+struct TauriEffectHandler<R: Runtime> {
+    app: AppHandle<R>,
 }
 
-impl EffectHandler for TauriEffectHandler {
+impl<R: Runtime> EffectHandler for TauriEffectHandler<R> {
     fn handle_effects(&self, effects: Vec<EngineEffect>) {
         let Some(state) = self.app.try_state::<AppState>() else {
             return;
@@ -98,7 +98,7 @@ impl EffectHandler for TauriEffectHandler {
 }
 
 impl AppState {
-    pub fn initialize(app: &AppHandle, persistence: PersistenceStore) -> Self {
+    pub fn initialize<R: Runtime>(app: &AppHandle<R>, persistence: PersistenceStore) -> Self {
         let data = persistence.load_app_data();
         let active_profile = data
             .profiles
@@ -160,9 +160,9 @@ impl AppState {
         self.data.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn update_settings(
+    pub fn update_settings<R: Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         incoming: AppSettings,
     ) -> AppResult<PersistedAppData> {
         let sanitized = sanitize_settings(incoming);
@@ -199,9 +199,9 @@ impl AppState {
         Ok(updated)
     }
 
-    pub fn upsert_profile(
+    pub fn upsert_profile<R: Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         mut profile: TimerProfile,
     ) -> AppResult<PersistedAppData> {
         profile.name = profile.name.trim().to_string();
@@ -229,7 +229,11 @@ impl AppState {
         Ok(updated)
     }
 
-    pub fn delete_profile(&self, app: &AppHandle, profile_id: &str) -> AppResult<PersistedAppData> {
+    pub fn delete_profile<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        profile_id: &str,
+    ) -> AppResult<PersistedAppData> {
         let (updated, switched_to) = {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let target = guard
@@ -264,9 +268,9 @@ impl AppState {
         Ok(updated)
     }
 
-    pub fn switch_profile(
+    pub fn switch_profile<R: Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         profile_id: &str,
         force: bool,
     ) -> AppResult<SwitchProfileResult> {
@@ -316,9 +320,9 @@ impl AppState {
         })
     }
 
-    pub fn apply_quick_duration(
+    pub fn apply_quick_duration<R: Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         interval_seconds: u32,
     ) -> AppResult<SwitchProfileResult> {
         let current_data = self.get_app_data();
@@ -357,7 +361,10 @@ impl AppState {
         })
     }
 
-    pub fn toggle_sound_muted(&self, app: &AppHandle) -> AppResult<PersistedAppData> {
+    pub fn toggle_sound_muted<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+    ) -> AppResult<PersistedAppData> {
         let snap = self.timer.snapshot();
         let next_muted = !snap.sound_muted;
         let data = self.get_app_data();
@@ -377,9 +384,9 @@ impl AppState {
         Ok(data)
     }
 
-    pub fn register_custom_sound(
+    pub fn register_custom_sound<R: Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         sound: CustomSound,
     ) -> AppResult<PersistedAppData> {
         let updated = {
@@ -392,9 +399,9 @@ impl AppState {
         Ok(updated)
     }
 
-    pub fn delete_custom_sound(
+    pub fn delete_custom_sound<R: Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         sound_id: &str,
     ) -> AppResult<PersistedAppData> {
         let (updated, fallback_needed, removed_path) = {
@@ -438,7 +445,7 @@ impl AppState {
         Ok(updated)
     }
 
-    pub fn reset_to_defaults(&self, app: &AppHandle) -> AppResult<PersistedAppData> {
+    pub fn reset_to_defaults<R: Runtime>(&self, app: &AppHandle<R>) -> AppResult<PersistedAppData> {
         let defaults = PersistedAppData {
             profiles: default_profiles(),
             ..PersistedAppData::default()
@@ -467,9 +474,9 @@ impl AppState {
         Ok(updated)
     }
 
-    pub fn toggle_floating_window(
+    pub fn toggle_floating_window<R: Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         visible_override: Option<bool>,
     ) -> AppResult<bool> {
         let (next_visible, updated) = {
@@ -513,7 +520,7 @@ impl AppState {
         let _ = self.persistence.save_app_data(&guard);
     }
 
-    pub fn shutdown_and_exit(&self, app: &AppHandle) {
+    pub fn shutdown_and_exit<R: Runtime>(&self, app: &AppHandle<R>) {
         self.is_quitting.store(true, Ordering::SeqCst);
         self.save_current_state_on_exit();
         app.exit(0);

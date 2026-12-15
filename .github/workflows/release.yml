@@ -43,6 +43,11 @@ jobs:
           test "$VERSION" = "$PKG_VER"
           test "$VERSION" = "$TAURI_VER"
           test "$VERSION" = "$CARGO_VER"
+
+      - name: Run Release Script Gate Tests
+        shell: bash
+        run: bash .github/scripts/test-release-scripts.sh
+
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -92,6 +97,22 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate macOS Signing & Notarization Secrets
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash .github/scripts/validate-apple-signing-env.sh
+
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -114,6 +135,14 @@ jobs:
       - run: pnpm build
       - run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Prepare App Store Connect API Key
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: bash .github/scripts/setup-apple-api-key.sh
+
       - name: Build Tauri Bundles
         shell: bash
         env:
@@ -121,16 +150,45 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
-            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          if [ "${RUNNER_OS:-}" = "macOS" ]; then
+            [ -z "${APPLE_SIGNING_IDENTITY:-}" ] && unset APPLE_SIGNING_IDENTITY
+            if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ] && [ -n "${APPLE_API_KEY_PATH:-}" ]; then
+              unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            else
+              unset APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
+            fi
+          else
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
           fi
           pnpm tauri build --target ${{ matrix.target }}
 
-      - name: Collect & Verify Release Artifacts
+      - name: Notarize & Staple macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ] && [ -n "${APPLE_API_KEY_PATH:-}" ]; then
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          else
+            unset APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
+          fi
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n1)
+          test -n "$DMG" && test -s "$DMG"
+          bash .github/scripts/notarize-macos-dmg.sh "$DMG"
+
+      - name: Collect Release Artifacts
         shell: bash
         run: |
           VERSION="${{ needs.validate-version.outputs.version }}"
@@ -166,6 +224,19 @@ jobs:
 
           ls -lh release-assets
 
+      - name: Verify Signed & Notarized macOS Release Asset
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          DMG=$(find release-assets -maxdepth 1 -name "Timey-*-macOS-*.dmg" | head -n1)
+          test -n "$DMG" && test -s "$DMG"
+          bash .github/scripts/verify-macos-release.sh "$DMG" "Timey.app"
+
+      - name: Cleanup Temporary Apple API Key
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: rm -rf "${RUNNER_TEMP:-/tmp}/apple-notary"
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-assets-${{ matrix.label }}
@@ -181,6 +252,20 @@ jobs:
         with:
           path: all-assets
           merge-multiple: true
+      - name: Verify All Expected Release Assets
+        shell: bash
+        run: |
+          VERSION="${{ needs.validate-version.outputs.version }}"
+          for asset in \
+            "Timey-${VERSION}-Windows-x64-Setup.exe" \
+            "Timey-${VERSION}-Windows-x64.msi" \
+            "Timey-${VERSION}-macOS-arm64.dmg" \
+            "Timey-${VERSION}-macOS-x64.dmg" \
+            "Timey-${VERSION}-Linux-x64.AppImage" \
+            "Timey-${VERSION}-Linux-x64.deb" \
+            "Timey-${VERSION}-Linux-x64.rpm"; do
+            test -s "all-assets/${asset}"
+          done
       - name: Generate SHA-256 Checksums
         shell: bash
         run: |
@@ -201,14 +286,14 @@ jobs:
           | Platform | Architecture | Installer |
           | :--- | :--- | :--- |
           | **Windows** | x64 | \`Timey-${VERSION}-Windows-x64-Setup.exe\` (NSIS) or \`Timey-${VERSION}-Windows-x64.msi\` |
-          | **macOS** | Apple Silicon (M1–M4) | \`Timey-${VERSION}-macOS-arm64.dmg\` |
-          | **macOS** | Intel (x64) | \`Timey-${VERSION}-macOS-x64.dmg\` |
+          | **macOS** | Apple Silicon (M1–M4) | \`Timey-${VERSION}-macOS-arm64.dmg\` (Developer ID signed & notarized) |
+          | **macOS** | Intel (x64) | \`Timey-${VERSION}-macOS-x64.dmg\` (Developer ID signed & notarized) |
           | **Linux** | x64 | \`Timey-${VERSION}-Linux-x64.AppImage\`, \`.deb\`, or \`.rpm\` |
 
           ### Installation Notes
 
           - **Windows**: Run \`Timey-${VERSION}-Windows-x64-Setup.exe\` (or \`.msi\`). If Windows Defender SmartScreen prompts on an unsigned build, select **More info** -> **Run anyway** after verifying the SHA-256 checksum.
-          - **macOS**: Open the \`.dmg\` matching your Mac and drag **Timey.app** to **Applications**. For unsigned builds, Control-click **Timey.app** -> **Open** (or **System Settings > Privacy & Security > Open Anyway**).
+          - **macOS**: Open the \`.dmg\` matching your Mac and drag **Timey.app** to **Applications**. Public release builds are Developer ID signed and notarized by Apple.
           - **Linux**: Install via \`sudo apt install ./Timey-${VERSION}-Linux-x64.deb\`, \`sudo dnf install ./Timey-${VERSION}-Linux-x64.rpm\`, or \`chmod +x Timey-${VERSION}-Linux-x64.AppImage && ./Timey-${VERSION}-Linux-x64.AppImage\`.
 
           ### Checksum Verification (\`SHA256SUMS.txt\`)

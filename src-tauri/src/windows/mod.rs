@@ -1,11 +1,11 @@
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Size};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Runtime, Size};
 
 use crate::models::{FloatingSize, WindowPosition};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const FLOATING_WINDOW_LABEL: &str = "floating";
 
-pub fn show_main_window(app: &AppHandle) {
+pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = win.unminimize();
         let _ = win.show();
@@ -13,13 +13,13 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
-pub fn hide_main_window(app: &AppHandle) {
+pub fn hide_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = win.hide();
     }
 }
 
-pub fn toggle_main_window(app: &AppHandle) {
+pub fn toggle_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let visible = win.is_visible().unwrap_or(false);
         let minimized = win.is_minimized().unwrap_or(false);
@@ -31,8 +31,8 @@ pub fn toggle_main_window(app: &AppHandle) {
     }
 }
 
-pub fn apply_floating_config(
-    app: &AppHandle,
+pub fn apply_floating_config<R: Runtime>(
+    app: &AppHandle<R>,
     size: FloatingSize,
     always_on_top: bool,
     position: Option<WindowPosition>,
@@ -56,7 +56,7 @@ pub fn apply_floating_config(
     }
 }
 
-pub fn set_floating_visible(app: &AppHandle, visible: bool) {
+pub fn set_floating_visible<R: Runtime>(app: &AppHandle<R>, visible: bool) {
     if let Some(win) = app.get_webview_window(FLOATING_WINDOW_LABEL) {
         if visible {
             let _ = win.show();

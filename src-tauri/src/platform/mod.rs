@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
@@ -6,7 +6,7 @@ use crate::models::ShortcutConfig;
 use crate::state::AppState;
 use crate::windows::toggle_main_window;
 
-pub fn sync_autostart(app: &AppHandle, enabled: bool) {
+pub fn sync_autostart<R: Runtime>(app: &AppHandle<R>, enabled: bool) {
     let manager = app.autolaunch();
     let current = manager.is_enabled().unwrap_or(false);
     if current == enabled {
@@ -22,7 +22,7 @@ pub fn sync_autostart(app: &AppHandle, enabled: bool) {
     }
 }
 
-pub fn sync_global_shortcuts(app: &AppHandle, shortcuts: &ShortcutConfig) {
+pub fn sync_global_shortcuts<R: Runtime>(app: &AppHandle<R>, shortcuts: &ShortcutConfig) {
     let gs = app.global_shortcut();
     if let Err(err) = gs.unregister_all() {
         log::warn!("Failed clearing existing global shortcuts: {}", err);
@@ -34,7 +34,7 @@ pub fn sync_global_shortcuts(app: &AppHandle, shortcuts: &ShortcutConfig) {
     register_action(app, &shortcuts.show_hide, "show_hide");
 }
 
-fn register_action(app: &AppHandle, accel: &str, action: &'static str) {
+fn register_action<R: Runtime>(app: &AppHandle<R>, accel: &str, action: &'static str) {
     let trimmed = accel.trim();
     if trimmed.is_empty() {
         return;

@@ -10,11 +10,13 @@ pub mod timer;
 pub mod tray;
 pub mod windows;
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Manager, RunEvent, Runtime, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
+use crate::error::AppResult;
 use crate::persistence::PersistenceStore;
 use crate::platform::{sync_autostart, sync_global_shortcuts};
 use crate::state::AppState;
@@ -24,11 +26,58 @@ use crate::windows::{
     MAIN_WINDOW_LABEL,
 };
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn init_managed_state<R: Runtime>(app: &tauri::App<R>, data_dir: PathBuf) -> AppResult<()> {
+    let persistence = PersistenceStore::new(data_dir)?;
+    let app_state = AppState::initialize(app.handle(), persistence);
+    app.manage(app_state);
+    app.state::<AppState>()
+        .restore_previous_session_if_enabled();
+    Ok(())
+}
+
+pub fn configure_invoke_handler<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder.invoke_handler(tauri::generate_handler![
+        commands::get_timer_state,
+        commands::timer_start,
+        commands::timer_pause,
+        commands::timer_resume,
+        commands::timer_restart,
+        commands::timer_stop,
+        commands::timer_skip,
+        commands::timer_reset,
+        commands::dismiss_alarm,
+        commands::acknowledge_missed,
+        commands::get_app_data,
+        commands::get_app_metadata,
+        commands::update_settings,
+        commands::upsert_profile,
+        commands::delete_profile,
+        commands::switch_profile,
+        commands::apply_quick_duration,
+        commands::preview_sound,
+        commands::stop_sound_preview,
+        commands::toggle_sound_muted,
+        commands::import_custom_sound,
+        commands::delete_custom_sound,
+        commands::reset_to_defaults,
+        commands::toggle_floating_window,
+        commands::set_floating_always_on_top,
+        commands::set_floating_size,
+        commands::show_main_window,
+        commands::quit_app,
+    ])
+}
+
+#[cfg(mobile)]
+#[tauri::mobile_entry_point]
 pub fn run() {
+    run_app(tauri::generate_context!());
+}
+
+pub fn run_app(context: tauri::Context<tauri::Wry>) {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
@@ -37,17 +86,9 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
-            let persistence = PersistenceStore::new(data_dir)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-            let app_state = AppState::initialize(app.handle(), persistence);
-            app_state.restore_previous_session_if_enabled();
-
+            let app_state = app.state::<AppState>();
             let initial_data = app_state.get_app_data();
             let initial_snap = app_state.timer.snapshot();
-
-            app.manage(app_state);
 
             init_tray(
                 app.handle(),
@@ -109,39 +150,18 @@ pub fn run() {
                 }
                 _ => {}
             }
-        })
-        .invoke_handler(tauri::generate_handler![
-            commands::get_timer_state,
-            commands::timer_start,
-            commands::timer_pause,
-            commands::timer_resume,
-            commands::timer_restart,
-            commands::timer_stop,
-            commands::timer_skip,
-            commands::timer_reset,
-            commands::dismiss_alarm,
-            commands::acknowledge_missed,
-            commands::get_app_data,
-            commands::get_app_metadata,
-            commands::update_settings,
-            commands::upsert_profile,
-            commands::delete_profile,
-            commands::switch_profile,
-            commands::apply_quick_duration,
-            commands::preview_sound,
-            commands::stop_sound_preview,
-            commands::toggle_sound_muted,
-            commands::import_custom_sound,
-            commands::delete_custom_sound,
-            commands::reset_to_defaults,
-            commands::toggle_floating_window,
-            commands::set_floating_always_on_top,
-            commands::set_floating_size,
-            commands::show_main_window,
-            commands::quit_app,
-        ])
-        .build(tauri::generate_context!())
+        });
+
+    let app = configure_invoke_handler(builder)
+        .build(context)
         .expect("error while building tauri application");
+
+    // Register AppState before app.run() so no window or WebView IPC can execute before state is managed.
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .expect("failed to resolve app data directory");
+    init_managed_state(&app, data_dir).expect("error while initializing application state");
 
     app.run(|app_handle, event| {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
