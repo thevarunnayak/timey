@@ -1,0 +1,133 @@
+name: Publish Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Windows release version (must match package manifests)"
+        required: true
+        default: "1.0.2"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Version & Release Availability
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          RAW="$RELEASE_VERSION"
+          VERSION="${RAW#v}"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VER=$(grep -m1 '^version = ' src-tauri/Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          echo "Requested: ${VERSION} | package.json: ${PKG_VER} | tauri.conf.json: ${TAURI_VER} | Cargo.toml: ${CARGO_VER}"
+          test "${VERSION}" = "${PKG_VER}"
+          test "${VERSION}" = "${TAURI_VER}"
+          test "${VERSION}" = "${CARGO_VER}"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${TAG} already exists on origin. Refusing to overwrite an existing tag."
+            exit 1
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "::error::GitHub Release ${TAG} already exists. Refusing to overwrite an existing release."
+            exit 1
+          fi
+
+  build-windows:
+    name: Build Windows x64 Installers
+    needs: [validate]
+    uses: ./.github/workflows/windows-test-build.yml
+    permissions:
+      contents: read
+
+  publish-windows-release:
+    name: Publish Windows GitHub Release
+    needs: [validate, build-windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-test-installers
+          path: release-assets
+
+      - name: Verify Windows Release Assets & Checksums
+        shell: bash
+        run: |
+          VERSION="${{ needs.validate.outputs.version }}"
+          test -s "release-assets/Timey-${VERSION}-Windows-x64-Setup.exe"
+          test -s "release-assets/Timey-${VERSION}-Windows-x64.msi"
+          cd release-assets
+          sha256sum "Timey-${VERSION}-Windows-x64-Setup.exe" "Timey-${VERSION}-Windows-x64.msi" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Prepare Release Notes
+        shell: bash
+        run: |
+          VERSION="${{ needs.validate.outputs.version }}"
+          sed 's/^          //' > release-notes.md <<EOF
+          ## Timey v${VERSION} (Windows x64)
+
+          **Timey** is a lightweight, offline-first desktop productivity utility for recurring focus intervals, movement breaks, hydration reminders, and eye rest.
+
+          > **Platform Availability:** This release provides **Windows (64-bit)** installers. **macOS and Linux builds are coming soon.**
+
+          ### What's Included
+
+          - **Reliable Startup State Initialization**: Initializes managed application state before window creation and the event loop, resolving the \`state not managed\` startup error on Windows.
+          - **Authoritative Rust Timer Engine**: Drift-free monotonic countdown scheduling with recurring focus/break cycles, quick presets, independent profiles, native audio alarms, desktop notifications, system tray controls, and a synchronized floating mini timer.
+
+          ### Downloads (Windows 10 / 11, 64-bit)
+
+          | Installer | File |
+          | :--- | :--- |
+          | **NSIS Setup Installer (Recommended)** | \`Timey-${VERSION}-Windows-x64-Setup.exe\` |
+          | **Windows Installer (MSI)** | \`Timey-${VERSION}-Windows-x64.msi\` |
+          | **SHA-256 Checksums** | \`SHA256SUMS.txt\` |
+
+          ### Installation Instructions
+
+          1. Download \`Timey-${VERSION}-Windows-x64-Setup.exe\` (recommended) or \`Timey-${VERSION}-Windows-x64.msi\`.
+          2. *(Optional)* Verify the file hash in PowerShell against \`SHA256SUMS.txt\`:
+             \`\`\`powershell
+             Get-FileHash .\Timey-${VERSION}-Windows-x64-Setup.exe -Algorithm SHA256
+             \`\`\`
+          3. Run the installer and follow the setup wizard. If Windows Defender SmartScreen displays _"Windows protected your PC"_ for this unsigned build, choose **More info** -> **Run anyway** after verifying the checksum.
+          4. Launch **Timey** from the Start Menu.
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "Timey ${{ needs.validate.outputs.tag }}"
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          body_path: release-notes.md
+          files: |
+            release-assets/Timey-${{ needs.validate.outputs.version }}-Windows-x64-Setup.exe
+            release-assets/Timey-${{ needs.validate.outputs.version }}-Windows-x64.msi
+            release-assets/SHA256SUMS.txt

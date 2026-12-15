@@ -1,8 +1,19 @@
 # Timey
 
-**Timey** is a lightweight, offline-first, privacy-first cross-platform desktop productivity utility built with **Tauri 2 (Rust)** and **React + TypeScript + Tailwind CSS v4**.
+**Timey** is a lightweight, offline-first, privacy-first desktop productivity utility built with **Tauri 2 (Rust)** and **React + TypeScript + Tailwind CSS v4** — available now for **Windows**, with macOS and Linux coming soon.
 
 Configure recurring focus intervals, movement breaks, hydration reminders, eye breaks, or stretching routines with native alarms, desktop notifications, a system tray menu, and an always-on-top floating mini timer.
+
+## Download Timey for Windows
+
+- **Version:** `v1.0.2`
+- **Platform:** Windows 10/11, 64-bit (`x64`)
+
+[**Download for Windows**](https://github.com/thevarunnayak/timey/releases/latest/download/Timey-1.0.2-Windows-x64-Setup.exe)
+
+> **Note:** macOS and Linux builds are coming soon.
+>
+> Visit the [GitHub Releases](https://github.com/thevarunnayak/timey/releases) page for the `.msi` installer, SHA-256 checksums, and release notes.
 
 ---
 
@@ -34,8 +45,8 @@ Configure recurring focus intervals, movement breaks, hydration reminders, eye b
 | [docs/releases.md](./docs/releases.md)                         | Release process, signing, notarization, and checksums  |
 | [docs/security.md](./docs/security.md)                         | Tauri 2 capabilities, CSP, and safe file import rules  |
 | [docs/windows-installation.md](./docs/windows-installation.md) | End-user Windows install guide                         |
-| [docs/macos-installation.md](./docs/macos-installation.md)     | End-user macOS install guide                           |
-| [docs/linux-installation.md](./docs/linux-installation.md)     | End-user Linux install guide                           |
+| [docs/macos-installation.md](./docs/macos-installation.md)     | End-user macOS install guide (installers coming soon)  |
+| [docs/linux-installation.md](./docs/linux-installation.md)     | End-user Linux install guide (installers coming soon)  |
 
 ---
 
