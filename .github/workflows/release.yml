@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 1.0.0)"
+        description: "Release version (e.g. 1.0.0 or v1.0.0)"
         required: true
         type: string
 
@@ -27,7 +27,8 @@ jobs:
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
+            RAW="${{ github.event.inputs.version }}"
+            VERSION="${RAW#v}"
             TAG="v${VERSION}"
           else
             TAG="${GITHUB_REF_NAME}"
@@ -49,12 +50,25 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
 
   build-installers:
     name: Build Installers (${{ matrix.label }})
@@ -93,22 +107,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
+      - run: pnpm build
       - run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build Tauri Bundles
+        shell: bash
         env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: pnpm tauri build --target ${{ matrix.target }}
+        run: |
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+          pnpm tauri build --target ${{ matrix.target }}
 
       - name: Collect & Verify Release Artifacts
         shell: bash
@@ -120,29 +140,31 @@ jobs:
           if [ "${{ matrix.label }}" = "Windows-x64" ]; then
             EXE=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -name "*.exe" | head -n1)
             MSI=$(find "$BUNDLE_DIR/msi" -maxdepth 1 -name "*.msi" | head -n1)
+            test -n "$EXE" && test -s "$EXE"
+            test -n "$MSI" && test -s "$MSI"
             cp "$EXE" "release-assets/Timey-${VERSION}-Windows-x64-Setup.exe"
             cp "$MSI" "release-assets/Timey-${VERSION}-Windows-x64.msi"
-            test -s "release-assets/Timey-${VERSION}-Windows-x64-Setup.exe"
-            test -s "release-assets/Timey-${VERSION}-Windows-x64.msi"
           elif [ "${{ matrix.label }}" = "macOS-arm64" ]; then
             DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n1)
+            test -n "$DMG" && test -s "$DMG"
             cp "$DMG" "release-assets/Timey-${VERSION}-macOS-arm64.dmg"
-            test -s "release-assets/Timey-${VERSION}-macOS-arm64.dmg"
           elif [ "${{ matrix.label }}" = "macOS-x64" ]; then
             DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n1)
+            test -n "$DMG" && test -s "$DMG"
             cp "$DMG" "release-assets/Timey-${VERSION}-macOS-x64.dmg"
-            test -s "release-assets/Timey-${VERSION}-macOS-x64.dmg"
           elif [ "${{ matrix.label }}" = "Linux-x64" ]; then
             APPIMAGE=$(find "$BUNDLE_DIR/appimage" -maxdepth 1 -name "*.AppImage" | head -n1)
             DEB=$(find "$BUNDLE_DIR/deb" -maxdepth 1 -name "*.deb" | head -n1)
             RPM=$(find "$BUNDLE_DIR/rpm" -maxdepth 1 -name "*.rpm" | head -n1)
+            test -n "$APPIMAGE" && test -s "$APPIMAGE"
+            test -n "$DEB" && test -s "$DEB"
+            test -n "$RPM" && test -s "$RPM"
             cp "$APPIMAGE" "release-assets/Timey-${VERSION}-Linux-x64.AppImage"
             cp "$DEB" "release-assets/Timey-${VERSION}-Linux-x64.deb"
             cp "$RPM" "release-assets/Timey-${VERSION}-Linux-x64.rpm"
-            test -s "release-assets/Timey-${VERSION}-Linux-x64.AppImage"
-            test -s "release-assets/Timey-${VERSION}-Linux-x64.deb"
-            test -s "release-assets/Timey-${VERSION}-Linux-x64.rpm"
           fi
+
+          ls -lh release-assets
 
       - uses: actions/upload-artifact@v4
         with:
@@ -165,11 +187,47 @@ jobs:
           cd all-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Prepare Release Notes
+        shell: bash
+        run: |
+          VERSION="${{ needs.validate-version.outputs.version }}"
+          sed 's/^          //' > release-notes.md <<EOF
+          ## Timey v${VERSION}
+
+          Lightweight, offline-first cross-platform desktop productivity utility for recurring work intervals, movement breaks, hydration reminders, and eye rest.
+
+          ### Downloads
+
+          | Platform | Architecture | Installer |
+          | :--- | :--- | :--- |
+          | **Windows** | x64 | \`Timey-${VERSION}-Windows-x64-Setup.exe\` (NSIS) or \`Timey-${VERSION}-Windows-x64.msi\` |
+          | **macOS** | Apple Silicon (M1–M4) | \`Timey-${VERSION}-macOS-arm64.dmg\` |
+          | **macOS** | Intel (x64) | \`Timey-${VERSION}-macOS-x64.dmg\` |
+          | **Linux** | x64 | \`Timey-${VERSION}-Linux-x64.AppImage\`, \`.deb\`, or \`.rpm\` |
+
+          ### Installation Notes
+
+          - **Windows**: Run \`Timey-${VERSION}-Windows-x64-Setup.exe\` (or \`.msi\`). If Windows Defender SmartScreen prompts on an unsigned build, select **More info** -> **Run anyway** after verifying the SHA-256 checksum.
+          - **macOS**: Open the \`.dmg\` matching your Mac and drag **Timey.app** to **Applications**. For unsigned builds, Control-click **Timey.app** -> **Open** (or **System Settings > Privacy & Security > Open Anyway**).
+          - **Linux**: Install via \`sudo apt install ./Timey-${VERSION}-Linux-x64.deb\`, \`sudo dnf install ./Timey-${VERSION}-Linux-x64.rpm\`, or \`chmod +x Timey-${VERSION}-Linux-x64.AppImage && ./Timey-${VERSION}-Linux-x64.AppImage\`.
+
+          ### Checksum Verification (\`SHA256SUMS.txt\`)
+
+          \`\`\`bash
+          # macOS / Linux
+          shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+          \`\`\`
+          \`\`\`powershell
+          # Windows PowerShell
+          Get-FileHash .\Timey-${VERSION}-Windows-x64-Setup.exe -Algorithm SHA256
+          \`\`\`
+          EOF
       - name: Create Draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.validate-version.outputs.tag }}
           name: "Timey ${{ needs.validate-version.outputs.tag }}"
           draft: true
+          body_path: release-notes.md
           generate_release_notes: true
           files: all-assets/*

@@ -148,7 +148,8 @@ pub fn import_custom_sound(
     state: State<'_, AppState>,
     source_path: String,
 ) -> AppResult<CustomSound> {
-    let custom = validate_and_import_audio(&PathBuf::from(source_path), &state.persistence.sounds_dir())?;
+    let custom =
+        validate_and_import_audio(&PathBuf::from(source_path), &state.persistence.sounds_dir())?;
     state.register_custom_sound(&app, custom.clone())?;
     Ok(custom)
 }

@@ -187,8 +187,9 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>) {
                             ) {
                                 sink.play();
                                 active_sink = Some(sink);
-                                stop_at =
-                                    Some(Instant::now() + Duration::from_secs(u64::from(duration_secs)));
+                                stop_at = Some(
+                                    Instant::now() + Duration::from_secs(u64::from(duration_secs)),
+                                );
                             }
                         }
                         Err(err) => {
@@ -408,7 +409,11 @@ mod tests {
             let wav = synthesize_builtin_wav(sound_id);
             assert!(wav.starts_with(b"RIFF"));
             let decoder = Decoder::new(Cursor::new(wav));
-            assert!(decoder.is_ok(), "Failed decoding built-in sound {}", sound_id);
+            assert!(
+                decoder.is_ok(),
+                "Failed decoding built-in sound {}",
+                sound_id
+            );
         }
     }
 

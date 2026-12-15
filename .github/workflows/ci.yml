@@ -115,4 +115,7 @@ jobs:
         with:
           workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
-      - run: pnpm tauri build --target ${{ matrix.target }}
+      - name: Build Tauri Bundles
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: pnpm tauri build --target ${{ matrix.target }}

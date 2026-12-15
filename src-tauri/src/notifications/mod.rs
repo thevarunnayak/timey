@@ -3,12 +3,7 @@ use tauri_plugin_notification::NotificationExt;
 
 use crate::models::AppSettings;
 
-pub fn send_native_notification(
-    app: &AppHandle,
-    settings: &AppSettings,
-    title: &str,
-    body: &str,
-) {
+pub fn send_native_notification(app: &AppHandle, settings: &AppSettings, title: &str, body: &str) {
     if !settings.notifications_enabled {
         return;
     }

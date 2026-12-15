@@ -349,7 +349,9 @@ pub fn validate_profile(profile: &TimerProfile) -> AppResult<()> {
         ));
     }
     if profile.sound_id.trim().is_empty() {
-        return Err(AppError::Validation("Sound selection cannot be empty".into()));
+        return Err(AppError::Validation(
+            "Sound selection cannot be empty".into(),
+        ));
     }
     Ok(())
 }

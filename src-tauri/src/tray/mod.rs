@@ -1,13 +1,13 @@
 use std::sync::Mutex;
 
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{
     image::Image,
     menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder},
     tray::{TrayIcon, TrayIconBuilder},
     AppHandle, Manager,
 };
-#[cfg(not(target_os = "macos"))]
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::models::{TimerSnapshot, TimerStatus};
 use crate::state::AppState;
@@ -29,31 +29,38 @@ pub struct TrayController {
     floating_item: MenuItem<tauri::Wry>,
 }
 
-pub fn init_tray(app: &AppHandle, initial_snapshot: &TimerSnapshot, floating_visible: bool) -> tauri::Result<()> {
+pub fn init_tray(
+    app: &AppHandle,
+    initial_snapshot: &TimerSnapshot,
+    floating_visible: bool,
+) -> tauri::Result<()> {
     // Prevent duplicate tray creation if already registered.
     if app.tray_by_id(TRAY_ID).is_some() {
         return Ok(());
     }
 
     let show_item = MenuItemBuilder::with_id("tray-show", "Show Timey").build(app)?;
-    let primary_action = MenuItemBuilder::with_id("tray-primary", primary_label(initial_snapshot.status)).build(app)?;
+    let primary_action =
+        MenuItemBuilder::with_id("tray-primary", primary_label(initial_snapshot.status))
+            .build(app)?;
     let restart_item = MenuItemBuilder::with_id("tray-restart", "Restart").build(app)?;
     let skip_item = MenuItemBuilder::with_id("tray-skip", "Skip")
-        .enabled(!matches!(initial_snapshot.status, TimerStatus::Idle | TimerStatus::Stopped))
+        .enabled(!matches!(
+            initial_snapshot.status,
+            TimerStatus::Idle | TimerStatus::Stopped
+        ))
         .build(app)?;
     let stop_item = MenuItemBuilder::with_id("tray-stop", "Stop")
-        .enabled(!matches!(initial_snapshot.status, TimerStatus::Idle | TimerStatus::Stopped))
+        .enabled(!matches!(
+            initial_snapshot.status,
+            TimerStatus::Idle | TimerStatus::Stopped
+        ))
         .build(app)?;
-    let sound_item = MenuItemBuilder::with_id(
-        "tray-sound",
-        sound_label(!initial_snapshot.sound_muted),
-    )
-    .build(app)?;
-    let floating_item = MenuItemBuilder::with_id(
-        "tray-floating",
-        floating_label(floating_visible),
-    )
-    .build(app)?;
+    let sound_item =
+        MenuItemBuilder::with_id("tray-sound", sound_label(!initial_snapshot.sound_muted))
+            .build(app)?;
+    let floating_item =
+        MenuItemBuilder::with_id("tray-floating", floating_label(floating_visible)).build(app)?;
     let quit_item = MenuItemBuilder::with_id("tray-quit", "Quit Timey").build(app)?;
 
     let menu: Menu<tauri::Wry> = MenuBuilder::new(app)
@@ -70,12 +77,11 @@ pub fn init_tray(app: &AppHandle, initial_snapshot: &TimerSnapshot, floating_vis
         .item(&quit_item)
         .build()?;
 
-    let icon = Image::from_bytes(TRAY_ICON_BYTES)
-        .or_else(|_| {
-            app.default_window_icon()
-                .cloned()
-                .ok_or_else(|| tauri::Error::AssetNotFound("tray icon".into()))
-        })?;
+    let icon = Image::from_bytes(TRAY_ICON_BYTES).or_else(|_| {
+        app.default_window_icon()
+            .cloned()
+            .ok_or_else(|| tauri::Error::AssetNotFound("tray icon".into()))
+    })?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -169,7 +175,9 @@ pub fn update_tray(
     let _ = ctrl.skip_item.set_enabled(active);
     let _ = ctrl.stop_item.set_enabled(active);
     let _ = ctrl.sound_item.set_text(sound_label(sound_on));
-    let _ = ctrl.floating_item.set_text(floating_label(floating_visible));
+    let _ = ctrl
+        .floating_item
+        .set_text(floating_label(floating_visible));
     let _ = ctrl.tray.set_tooltip(Some(format_tooltip(snapshot)));
 }
 
@@ -199,7 +207,7 @@ fn floating_label(visible: bool) -> &'static str {
 }
 
 fn format_tooltip(snapshot: &TimerSnapshot) -> String {
-    let secs = (snapshot.remaining_ms + 999) / 1000;
+    let secs = snapshot.remaining_ms.div_ceil(1000);
     let mins = secs / 60;
     let rem_s = secs % 60;
     let state = match snapshot.status {

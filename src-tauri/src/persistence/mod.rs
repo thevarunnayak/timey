@@ -72,7 +72,10 @@ impl PersistenceStore {
                     parsed
                 }
                 Err(err) => {
-                    log::warn!("Corrupted app_data.json ({}); backing up and restoring defaults", err);
+                    log::warn!(
+                        "Corrupted app_data.json ({}); backing up and restoring defaults",
+                        err
+                    );
                     self.backup_corrupted_file(&path);
                     PersistedAppData::default()
                 }
@@ -182,7 +185,7 @@ mod tests {
         let session = PersistedTimerSession {
             status: crate::models::TimerStatus::Paused,
             active_profile_id: "deep-work".to_string(),
-            interval_duration_ms: 1800_000,
+            interval_duration_ms: 1_800_000,
             remaining_ms: 900_000,
             cycle_count: 2,
             saved_at_epoch_ms: 123456,

@@ -50,7 +50,8 @@ impl EffectHandler for TauriEffectHandler {
                 }
                 EngineEffect::AlarmStarted { snapshot, profile } => {
                     if settings.sound_enabled && !snapshot.sound_muted {
-                        let custom_path = resolve_custom_sound_path(&profile.sound_id, &custom_sounds);
+                        let custom_path =
+                            resolve_custom_sound_path(&profile.sound_id, &custom_sounds);
                         state.audio.play_alarm(
                             &profile.sound_id,
                             custom_path,
@@ -228,11 +229,7 @@ impl AppState {
         Ok(updated)
     }
 
-    pub fn delete_profile(
-        &self,
-        app: &AppHandle,
-        profile_id: &str,
-    ) -> AppResult<PersistedAppData> {
+    pub fn delete_profile(&self, app: &AppHandle, profile_id: &str) -> AppResult<PersistedAppData> {
         let (updated, switched_to) = {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let target = guard
