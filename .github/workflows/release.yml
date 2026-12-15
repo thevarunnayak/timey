@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  validate-version:
+    name: Validate Version & Quality Gates
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+            TAG="v${VERSION}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VER=$(grep -m1 '^version = ' src-tauri/Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          echo "Tag version: $VERSION | package.json: $PKG_VER | tauri.conf.json: $TAURI_VER | Cargo.toml: $CARGO_VER"
+          test "$VERSION" = "$PKG_VER"
+          test "$VERSION" = "$TAURI_VER"
+          test "$VERSION" = "$CARGO_VER"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+  build-installers:
+    name: Build Installers (${{ matrix.label }})
+    needs: [validate-version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - label: macOS-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - label: macOS-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - label: Linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install Linux dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev patchelf rpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: pnpm install --frozen-lockfile
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri Bundles
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm tauri build --target ${{ matrix.target }}
+
+      - name: Collect & Verify Release Artifacts
+        shell: bash
+        run: |
+          VERSION="${{ needs.validate-version.outputs.version }}"
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          mkdir -p release-assets
+
+          if [ "${{ matrix.label }}" = "Windows-x64" ]; then
+            EXE=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -name "*.exe" | head -n1)
+            MSI=$(find "$BUNDLE_DIR/msi" -maxdepth 1 -name "*.msi" | head -n1)
+            cp "$EXE" "release-assets/Timey-${VERSION}-Windows-x64-Setup.exe"
+            cp "$MSI" "release-assets/Timey-${VERSION}-Windows-x64.msi"
+            test -s "release-assets/Timey-${VERSION}-Windows-x64-Setup.exe"
+            test -s "release-assets/Timey-${VERSION}-Windows-x64.msi"
+          elif [ "${{ matrix.label }}" = "macOS-arm64" ]; then
+            DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n1)
+            cp "$DMG" "release-assets/Timey-${VERSION}-macOS-arm64.dmg"
+            test -s "release-assets/Timey-${VERSION}-macOS-arm64.dmg"
+          elif [ "${{ matrix.label }}" = "macOS-x64" ]; then
+            DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n1)
+            cp "$DMG" "release-assets/Timey-${VERSION}-macOS-x64.dmg"
+            test -s "release-assets/Timey-${VERSION}-macOS-x64.dmg"
+          elif [ "${{ matrix.label }}" = "Linux-x64" ]; then
+            APPIMAGE=$(find "$BUNDLE_DIR/appimage" -maxdepth 1 -name "*.AppImage" | head -n1)
+            DEB=$(find "$BUNDLE_DIR/deb" -maxdepth 1 -name "*.deb" | head -n1)
+            RPM=$(find "$BUNDLE_DIR/rpm" -maxdepth 1 -name "*.rpm" | head -n1)
+            cp "$APPIMAGE" "release-assets/Timey-${VERSION}-Linux-x64.AppImage"
+            cp "$DEB" "release-assets/Timey-${VERSION}-Linux-x64.deb"
+            cp "$RPM" "release-assets/Timey-${VERSION}-Linux-x64.rpm"
+            test -s "release-assets/Timey-${VERSION}-Linux-x64.AppImage"
+            test -s "release-assets/Timey-${VERSION}-Linux-x64.deb"
+            test -s "release-assets/Timey-${VERSION}-Linux-x64.rpm"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.label }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-draft-release:
+    name: Generate Checksums & Draft Release
+    needs: [validate-version, build-installers]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+      - name: Generate SHA-256 Checksums
+        shell: bash
+        run: |
+          cd all-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate-version.outputs.tag }}
+          name: "Timey ${{ needs.validate-version.outputs.tag }}"
+          draft: true
+          generate_release_notes: true
+          files: all-assets/*

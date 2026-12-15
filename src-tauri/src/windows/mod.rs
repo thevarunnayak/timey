@@ -1,0 +1,67 @@
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Size};
+
+use crate::models::{FloatingSize, WindowPosition};
+
+pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const FLOATING_WINDOW_LABEL: &str = "floating";
+
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+pub fn hide_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = win.hide();
+    }
+}
+
+pub fn toggle_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let visible = win.is_visible().unwrap_or(false);
+        let minimized = win.is_minimized().unwrap_or(false);
+        if visible && !minimized {
+            let _ = win.hide();
+        } else {
+            show_main_window(app);
+        }
+    }
+}
+
+pub fn apply_floating_config(
+    app: &AppHandle,
+    size: FloatingSize,
+    always_on_top: bool,
+    position: Option<WindowPosition>,
+) {
+    if let Some(win) = app.get_webview_window(FLOATING_WINDOW_LABEL) {
+        let (w, h) = match size {
+            FloatingSize::Compact => (196.0, 82.0),
+            FloatingSize::Standard => (244.0, 116.0),
+        };
+        let _ = win.set_size(Size::Logical(LogicalSize::new(w, h)));
+        let _ = win.set_always_on_top(always_on_top);
+        if let Some(pos) = position {
+            // Guard against absurd off-screen coordinates
+            if pos.x > -2000 && pos.x < 10000 && pos.y > -2000 && pos.y < 10000 {
+                let _ = win.set_position(tauri::Position::Logical(LogicalPosition::new(
+                    f64::from(pos.x),
+                    f64::from(pos.y),
+                )));
+            }
+        }
+    }
+}
+
+pub fn set_floating_visible(app: &AppHandle, visible: bool) {
+    if let Some(win) = app.get_webview_window(FLOATING_WINDOW_LABEL) {
+        if visible {
+            let _ = win.show();
+        } else {
+            let _ = win.hide();
+        }
+    }
+}

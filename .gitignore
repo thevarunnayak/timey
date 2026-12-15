@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+dist-ssr/
+src-tauri/target/
+src-tauri/gen/
+
+# Testing & coverage
+coverage/
+playwright-report/
+test-results/
+
+# Local environment & signing secrets (NEVER commit)
+.env
+.env.*
+*.p12
+*.pfx
+*.pem
+*.key
+*.mobileprovision
+
+# OS files
+.DS_Store
+Thumbs.db
