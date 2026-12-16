@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::error::AppResult;
 use crate::models::{
@@ -14,13 +15,17 @@ const SOUNDS_DIR: &str = "sounds";
 #[derive(Debug, Clone)]
 pub struct PersistenceStore {
     base_dir: PathBuf,
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl PersistenceStore {
     pub fn new(base_dir: PathBuf) -> AppResult<Self> {
         fs::create_dir_all(&base_dir)?;
         fs::create_dir_all(base_dir.join(SOUNDS_DIR))?;
-        Ok(Self { base_dir })
+        Ok(Self {
+            base_dir,
+            io_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     pub fn app_data_path(&self) -> PathBuf {
@@ -119,6 +124,7 @@ impl PersistenceStore {
     }
 
     pub fn clear_session(&self) -> AppResult<()> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.session_path();
         if path.exists() {
             fs::remove_file(path)?;
@@ -137,6 +143,7 @@ impl PersistenceStore {
     }
 
     fn atomic_write(&self, target: &Path, bytes: &[u8]) -> AppResult<()> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -192,5 +199,29 @@ mod tests {
         };
         store.save_session(&session).expect("save session");
         assert_eq!(store.load_session(), Some(session));
+    }
+
+    #[test]
+    fn concurrent_saves_preserve_valid_json_without_corruption() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = tempdir().expect("tempdir");
+        let store = Arc::new(PersistenceStore::new(dir.path().to_path_buf()).expect("store"));
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let s = Arc::clone(&store);
+            handles.push(thread::spawn(move || {
+                let mut data = PersistedAppData::default();
+                data.settings.floating_opacity = 60 + idx;
+                s.save_app_data(&data).expect("concurrent save");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread join");
+        }
+
+        let reloaded = store.load_app_data();
+        assert!((60..68).contains(&reloaded.settings.floating_opacity));
     }
 }

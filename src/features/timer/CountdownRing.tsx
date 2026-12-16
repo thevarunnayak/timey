@@ -57,7 +57,7 @@ export function CountdownRing({
           strokeLinecap="round"
           strokeDasharray={circumference}
           strokeDashoffset={strokeDashoffset}
-          className="transition-[stroke-dashoffset,stroke] duration-200 ease-out"
+          className="transition-[stroke-dashoffset,stroke] duration-300 ease-out"
         />
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center px-4 text-center">

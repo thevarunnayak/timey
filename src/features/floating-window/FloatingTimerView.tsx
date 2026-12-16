@@ -46,7 +46,7 @@ export function FloatingTimerView() {
   const opacity = Math.max(0.5, Math.min(1, appData.settings.floatingOpacity / 100));
 
   const dotColor = isAlarm
-    ? "bg-[var(--status-alarm)] animate-ping"
+    ? "bg-[var(--status-alarm)]"
     : isRunning
       ? "bg-[var(--status-running)]"
       : isPaused
@@ -55,8 +55,8 @@ export function FloatingTimerView() {
 
   return (
     <div
-      style={{ opacity }}
-      className="flex h-full w-full flex-col justify-between rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--bg-floating)] px-3 py-2.5 shadow-[var(--shadow-md)] backdrop-blur-md"
+      style={opacity < 1 ? { opacity } : undefined}
+      className="flex h-full w-full flex-col justify-between rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2.5"
     >
       {/* Drag bar */}
       <div

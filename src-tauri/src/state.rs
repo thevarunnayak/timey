@@ -1,6 +1,10 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(debug_assertions)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(debug_assertions)]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
@@ -15,15 +19,133 @@ use crate::persistence::PersistenceStore;
 use crate::platform::{sync_autostart, sync_global_shortcuts};
 use crate::timer::{EffectHandler, EngineEffect, TimerEngine};
 use crate::tray::{update_tray, TrayController};
-use crate::windows::{apply_floating_config, set_floating_visible};
+use crate::windows::{
+    apply_floating_config, set_floating_visible, FLOATING_WINDOW_LABEL, MAIN_WINDOW_LABEL,
+};
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct DevMetrics {
+    engine_ticks: AtomicU64,
+    timer_state_emits: AtomicU64,
+    tray_updates: AtomicU64,
+    data_lock_count: AtomicU64,
+    max_data_lock_us: AtomicU64,
+    last_report_epoch_ms: AtomicU64,
+}
+
+#[cfg(debug_assertions)]
+impl DevMetrics {
+    fn record_data_lock(&self, hold_us: u64) {
+        self.data_lock_count.fetch_add(1, Ordering::Relaxed);
+        let mut prev = self.max_data_lock_us.load(Ordering::Relaxed);
+        while hold_us > prev {
+            match self.max_data_lock_us.compare_exchange_weak(
+                prev,
+                hold_us,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+
+    fn record_tick(&self, emitted_windows: u64, tray_updated: bool) {
+        self.engine_ticks.fetch_add(1, Ordering::Relaxed);
+        if emitted_windows > 0 {
+            self.timer_state_emits
+                .fetch_add(emitted_windows, Ordering::Relaxed);
+        }
+        if tray_updated {
+            self.tray_updates.fetch_add(1, Ordering::Relaxed);
+        }
+        self.maybe_report();
+    }
+
+    fn maybe_report(&self) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last = self.last_report_epoch_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < 10_000 {
+            return;
+        }
+        if self
+            .last_report_epoch_ms
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if last == 0 {
+            return;
+        }
+        let ticks = self.engine_ticks.swap(0, Ordering::Relaxed);
+        let emits = self.timer_state_emits.swap(0, Ordering::Relaxed);
+        let tray = self.tray_updates.swap(0, Ordering::Relaxed);
+        let locks = self.data_lock_count.swap(0, Ordering::Relaxed);
+        let max_lock_us = self.max_data_lock_us.swap(0, Ordering::Relaxed);
+        if ticks > 0 || emits > 0 || tray > 0 || locks > 0 {
+            log::debug!(
+                "perf(10s): ticks={}, timer_emits={}, tray_updates={}, data_locks={}, max_data_lock_us={}",
+                ticks,
+                emits,
+                tray,
+                locks,
+                max_lock_us
+            );
+        }
+    }
+}
 
 pub struct AppState {
     pub persistence: PersistenceStore,
     pub data: Mutex<PersistedAppData>,
+    persist_io_lock: Mutex<()>,
     pub timer: Arc<TimerEngine>,
     pub audio: Arc<AudioEngine>,
     pub tray: Mutex<Option<TrayController>>,
     pub is_quitting: AtomicBool,
+    sound_enabled: AtomicBool,
+    floating_enabled: AtomicBool,
+    floating_pos_dirty: AtomicBool,
+    floating_pos_x: AtomicI32,
+    floating_pos_y: AtomicI32,
+    #[cfg(debug_assertions)]
+    dev_metrics: DevMetrics,
+}
+
+fn is_window_visible<R: Runtime>(app: &AppHandle<R>, label: &str) -> bool {
+    app.get_webview_window(label)
+        .and_then(|win| win.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn emit_timer_state_to_visible<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    snapshot: &crate::models::TimerSnapshot,
+) -> u64 {
+    let mut count = 0_u64;
+    if is_window_visible(app, MAIN_WINDOW_LABEL)
+        && app
+            .emit_to(MAIN_WINDOW_LABEL, "timer:state", snapshot)
+            .is_ok()
+    {
+        count += 1;
+    }
+    if state.floating_enabled.load(Ordering::Relaxed)
+        && is_window_visible(app, FLOATING_WINDOW_LABEL)
+        && app
+            .emit_to(FLOATING_WINDOW_LABEL, "timer:state", snapshot)
+            .is_ok()
+    {
+        count += 1;
+    }
+    count
 }
 
 struct TauriEffectHandler<R: Runtime> {
@@ -36,19 +158,28 @@ impl<R: Runtime> EffectHandler for TauriEffectHandler<R> {
             return;
         };
 
-        let (settings, custom_sounds) = {
-            let guard = state.data.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.settings.clone(), guard.custom_sounds.clone())
-        };
+        let mut cached_settings: Option<(AppSettings, Vec<CustomSound>)> = None;
 
         for effect in effects {
             match effect {
                 EngineEffect::StateChanged(snapshot) => {
-                    let sound_on = settings.sound_enabled && !snapshot.sound_muted;
-                    update_tray(&state.tray, &snapshot, sound_on, settings.floating_enabled);
-                    let _ = self.app.emit("timer:state", &snapshot);
+                    let sound_on =
+                        state.sound_enabled.load(Ordering::Relaxed) && !snapshot.sound_muted;
+                    let floating_visible = state.floating_enabled.load(Ordering::Relaxed);
+                    let tray_updated =
+                        update_tray(&state.tray, &snapshot, sound_on, floating_visible);
+                    let emitted_windows = emit_timer_state_to_visible(&self.app, &state, &snapshot);
+                    #[cfg(debug_assertions)]
+                    state.dev_metrics.record_tick(emitted_windows, tray_updated);
+                    #[cfg(not(debug_assertions))]
+                    let _ = (tray_updated, emitted_windows);
                 }
                 EngineEffect::AlarmStarted { snapshot, profile } => {
+                    let (settings, custom_sounds) = cached_settings
+                        .get_or_insert_with(|| {
+                            state.with_data_read(|d| (d.settings.clone(), d.custom_sounds.clone()))
+                        })
+                        .clone();
                     if settings.sound_enabled && !snapshot.sound_muted {
                         let custom_path =
                             resolve_custom_sound_path(&profile.sound_id, &custom_sounds);
@@ -77,6 +208,11 @@ impl<R: Runtime> EffectHandler for TauriEffectHandler<R> {
                     state.audio.stop();
                 }
                 EngineEffect::MissedInterval(notice) => {
+                    let (settings, _) = cached_settings
+                        .get_or_insert_with(|| {
+                            state.with_data_read(|d| (d.settings.clone(), d.custom_sounds.clone()))
+                        })
+                        .clone();
                     if settings.notify_on_missed_interval {
                         send_native_notification(
                             &self.app,
@@ -107,11 +243,19 @@ impl AppState {
             .cloned()
             .unwrap_or_else(|| data.profiles[0].clone());
 
+        let sound_enabled = data.settings.sound_enabled;
+        let floating_enabled = data.settings.floating_enabled;
+        let (init_x, init_y) = data
+            .settings
+            .floating_position
+            .map(|p| (p.x, p.y))
+            .unwrap_or((0, 0));
+
         let audio = Arc::new(AudioEngine::new());
         let handler: Arc<dyn EffectHandler> = Arc::new(TauriEffectHandler { app: app.clone() });
         let timer = TimerEngine::new(
             active_profile,
-            data.settings.sound_enabled,
+            sound_enabled,
             data.settings.sleep_wake_policy,
             handler,
         );
@@ -119,24 +263,75 @@ impl AppState {
         Self {
             persistence,
             data: Mutex::new(data),
+            persist_io_lock: Mutex::new(()),
             timer,
             audio,
             tray: Mutex::new(None),
             is_quitting: AtomicBool::new(false),
+            sound_enabled: AtomicBool::new(sound_enabled),
+            floating_enabled: AtomicBool::new(floating_enabled),
+            floating_pos_dirty: AtomicBool::new(false),
+            floating_pos_x: AtomicI32::new(init_x),
+            floating_pos_y: AtomicI32::new(init_y),
+            #[cfg(debug_assertions)]
+            dev_metrics: DevMetrics::default(),
         }
     }
 
+    fn with_data_read<T>(&self, f: impl FnOnce(&PersistedAppData) -> T) -> T {
+        #[cfg(debug_assertions)]
+        let start = Instant::now();
+        let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let out = f(&guard);
+        drop(guard);
+        #[cfg(debug_assertions)]
+        self.dev_metrics
+            .record_data_lock(start.elapsed().as_micros() as u64);
+        out
+    }
+
+    fn with_data_mut<T>(&self, f: impl FnOnce(&mut PersistedAppData) -> T) -> T {
+        #[cfg(debug_assertions)]
+        let start = Instant::now();
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let out = f(&mut guard);
+        drop(guard);
+        #[cfg(debug_assertions)]
+        self.dev_metrics
+            .record_data_lock(start.elapsed().as_micros() as u64);
+        out
+    }
+
+    fn flush_floating_position_locked(&self, guard: &mut PersistedAppData) {
+        if self.floating_pos_dirty.swap(false, Ordering::AcqRel) {
+            guard.settings.floating_position = Some(WindowPosition {
+                x: self.floating_pos_x.load(Ordering::Acquire),
+                y: self.floating_pos_y.load(Ordering::Acquire),
+            });
+        }
+    }
+
+    /// Serializes disk writes without holding `self.data` across file I/O.
+    fn persist_latest_app_data(&self) -> AppResult<PersistedAppData> {
+        let _io_guard = self
+            .persist_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let snapshot = self.with_data_mut(|guard| {
+            self.flush_floating_position_locked(guard);
+            guard.clone()
+        });
+        self.persistence.save_app_data(&snapshot)?;
+        Ok(snapshot)
+    }
+
     pub fn restore_previous_session_if_enabled(&self) {
-        let should_restore = {
-            let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-            guard.settings.restore_session
-        };
+        let should_restore = self.with_data_read(|guard| guard.settings.restore_session);
         if !should_restore {
             return;
         }
         if let Some(session) = self.persistence.load_session() {
-            let profile = {
-                let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            let profile = self.with_data_mut(|guard| {
                 if let Some(found) = guard
                     .profiles
                     .iter()
@@ -148,7 +343,7 @@ impl AppState {
                 } else {
                     None
                 }
-            };
+            });
             if let Some(p) = profile {
                 self.timer.apply_profile(p, false);
                 self.timer.restore_session(&session);
@@ -157,7 +352,14 @@ impl AppState {
     }
 
     pub fn get_app_data(&self) -> PersistedAppData {
-        self.data.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        if self.floating_pos_dirty.load(Ordering::Acquire) {
+            self.with_data_mut(|guard| {
+                self.flush_floating_position_locked(guard);
+                guard.clone()
+            })
+        } else {
+            self.with_data_read(|guard| guard.clone())
+        }
     }
 
     pub fn update_settings<R: Runtime>(
@@ -165,15 +367,38 @@ impl AppState {
         app: &AppHandle<R>,
         incoming: AppSettings,
     ) -> AppResult<PersistedAppData> {
-        let sanitized = sanitize_settings(incoming);
-        let (updated, prev_shortcuts, prev_autostart) = {
-            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_shortcuts = guard.settings.shortcuts.clone();
-            let prev_autostart = guard.settings.start_on_login;
-            guard.settings = sanitized;
-            self.persistence.save_app_data(&guard)?;
-            (guard.clone(), prev_shortcuts, prev_autostart)
-        };
+        let mut sanitized = sanitize_settings(incoming);
+        let (prev_shortcuts, prev_autostart, prev_floating_size, prev_always_on_top, prev_pos) =
+            self.with_data_mut(|guard| {
+                let pre_flush_pos = guard.settings.floating_position;
+                let had_dirty_pos = self.floating_pos_dirty.load(Ordering::Acquire);
+                self.flush_floating_position_locked(guard);
+                let prev_shortcuts = guard.settings.shortcuts.clone();
+                let prev_autostart = guard.settings.start_on_login;
+                let prev_floating_size = guard.settings.floating_size;
+                let prev_always_on_top = guard.settings.floating_always_on_top;
+                let prev_pos = guard.settings.floating_position;
+                // Keep latest dragged coordinates if caller sent stale/unchanged position.
+                if (sanitized.floating_position.is_none() && prev_pos.is_some())
+                    || (had_dirty_pos && sanitized.floating_position == pre_flush_pos)
+                {
+                    sanitized.floating_position = prev_pos;
+                }
+                guard.settings = sanitized;
+                (
+                    prev_shortcuts,
+                    prev_autostart,
+                    prev_floating_size,
+                    prev_always_on_top,
+                    prev_pos,
+                )
+            });
+
+        let updated = self.persist_latest_app_data()?;
+        self.sound_enabled
+            .store(updated.settings.sound_enabled, Ordering::Relaxed);
+        self.floating_enabled
+            .store(updated.settings.floating_enabled, Ordering::Relaxed);
 
         let snap = self.timer.snapshot();
         self.timer
@@ -188,12 +413,17 @@ impl AppState {
             sync_global_shortcuts(app, &updated.settings.shortcuts);
         }
 
-        apply_floating_config(
-            app,
-            updated.settings.floating_size,
-            updated.settings.floating_always_on_top,
-            updated.settings.floating_position,
-        );
+        let floating_changed = updated.settings.floating_size != prev_floating_size
+            || updated.settings.floating_always_on_top != prev_always_on_top
+            || updated.settings.floating_position != prev_pos;
+        if floating_changed {
+            apply_floating_config(
+                app,
+                updated.settings.floating_size,
+                updated.settings.floating_always_on_top,
+                updated.settings.floating_position,
+            );
+        }
 
         let _ = app.emit("app:data-updated", &updated);
         Ok(updated)
@@ -208,8 +438,7 @@ impl AppState {
         profile.description = profile.description.trim().to_string();
         validate_profile(&profile)?;
 
-        let (updated, is_active) = {
-            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let is_active = self.with_data_mut(|guard| {
             if let Some(existing) = guard.profiles.iter_mut().find(|p| p.id == profile.id) {
                 profile.is_built_in = existing.is_built_in;
                 *existing = profile.clone();
@@ -217,10 +446,9 @@ impl AppState {
                 profile.is_built_in = false;
                 guard.profiles.push(profile.clone());
             }
-            let is_active = guard.active_profile_id == profile.id;
-            self.persistence.save_app_data(&guard)?;
-            (guard.clone(), is_active)
-        };
+            guard.active_profile_id == profile.id
+        });
+        let updated = self.persist_latest_app_data()?;
 
         if is_active {
             self.timer.apply_profile(profile, false);
@@ -234,8 +462,7 @@ impl AppState {
         app: &AppHandle<R>,
         profile_id: &str,
     ) -> AppResult<PersistedAppData> {
-        let (updated, switched_to) = {
-            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let switched_to = self.with_data_mut(|guard| {
             let target = guard
                 .profiles
                 .iter()
@@ -257,9 +484,9 @@ impl AppState {
             if guard.settings.default_profile_id == profile_id {
                 guard.settings.default_profile_id = guard.profiles[0].id.clone();
             }
-            self.persistence.save_app_data(&guard)?;
-            (guard.clone(), switched_to)
-        };
+            Ok(switched_to)
+        })?;
+        let updated = self.persist_latest_app_data()?;
 
         if let Some(profile) = switched_to {
             self.timer.apply_profile(profile, true);
@@ -274,16 +501,15 @@ impl AppState {
         profile_id: &str,
         force: bool,
     ) -> AppResult<SwitchProfileResult> {
-        let (target_profile, current_data) = {
-            let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let (target_profile, current_data) = self.with_data_read(|guard| {
             let found = guard
                 .profiles
                 .iter()
                 .find(|p| p.id == profile_id)
                 .cloned()
                 .ok_or_else(|| AppError::NotFound(profile_id.to_string()))?;
-            (found, guard.clone())
-        };
+            Ok::<_, AppError>((found, guard.clone()))
+        })?;
 
         if current_data.active_profile_id == profile_id {
             return Ok(SwitchProfileResult {
@@ -303,12 +529,10 @@ impl AppState {
             });
         }
 
-        let updated = {
-            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_data_mut(|guard| {
             guard.active_profile_id = target_profile.id.clone();
-            self.persistence.save_app_data(&guard)?;
-            guard.clone()
-        };
+        });
+        let updated = self.persist_latest_app_data()?;
 
         let timer = self.timer.apply_profile(target_profile, true);
         let _ = app.emit("app:data-updated", &updated);
@@ -335,8 +559,7 @@ impl AppState {
             });
         }
 
-        let updated_profile = {
-            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let updated_profile = self.with_data_mut(|guard| {
             let active_id = guard.active_profile_id.clone();
             let profile = guard
                 .profiles
@@ -345,12 +568,10 @@ impl AppState {
                 .ok_or_else(|| AppError::NotFound(active_id.clone()))?;
             profile.interval_seconds = interval_seconds;
             validate_profile(profile)?;
-            let cloned = profile.clone();
-            self.persistence.save_app_data(&guard)?;
-            cloned
-        };
+            Ok::<_, AppError>(profile.clone())
+        })?;
 
-        let updated = self.get_app_data();
+        let updated = self.persist_latest_app_data()?;
         let timer = self.timer.apply_profile(updated_profile, true);
         let _ = app.emit("app:data-updated", &updated);
         Ok(SwitchProfileResult {
@@ -389,12 +610,10 @@ impl AppState {
         app: &AppHandle<R>,
         sound: CustomSound,
     ) -> AppResult<PersistedAppData> {
-        let updated = {
-            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_data_mut(|guard| {
             guard.custom_sounds.push(sound);
-            self.persistence.save_app_data(&guard)?;
-            guard.clone()
-        };
+        });
+        let updated = self.persist_latest_app_data()?;
         let _ = app.emit("app:data-updated", &updated);
         Ok(updated)
     }
@@ -404,8 +623,7 @@ impl AppState {
         app: &AppHandle<R>,
         sound_id: &str,
     ) -> AppResult<PersistedAppData> {
-        let (updated, fallback_needed, removed_path) = {
-            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let (fallback_needed, removed_path) = self.with_data_mut(|guard| {
             let removed_path = guard
                 .custom_sounds
                 .iter()
@@ -422,9 +640,9 @@ impl AppState {
                     }
                 }
             }
-            self.persistence.save_app_data(&guard)?;
-            (guard.clone(), active_changed, removed_path)
-        };
+            (active_changed, removed_path)
+        });
+        let updated = self.persist_latest_app_data()?;
 
         if let Some(path) = removed_path {
             if path.is_file() {
@@ -450,14 +668,17 @@ impl AppState {
             profiles: default_profiles(),
             ..PersistedAppData::default()
         };
-        let updated = {
-            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_data_mut(|guard| {
             *guard = defaults;
             // Preserve onboarding completed so user stays inside the app after reset
             guard.settings.onboarding_completed = true;
-            self.persistence.save_app_data(&guard)?;
-            guard.clone()
-        };
+        });
+        self.floating_pos_dirty.store(false, Ordering::Release);
+        let updated = self.persist_latest_app_data()?;
+        self.sound_enabled
+            .store(updated.settings.sound_enabled, Ordering::Relaxed);
+        self.floating_enabled
+            .store(updated.settings.floating_enabled, Ordering::Relaxed);
 
         self.audio.stop();
         let active_profile = updated.profiles[0].clone();
@@ -479,20 +700,23 @@ impl AppState {
         app: &AppHandle<R>,
         visible_override: Option<bool>,
     ) -> AppResult<bool> {
-        let (next_visible, updated) = {
-            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let next_visible = self.with_data_mut(|guard| {
+            self.flush_floating_position_locked(guard);
             let next_visible = visible_override.unwrap_or(!guard.settings.floating_enabled);
             guard.settings.floating_enabled = next_visible;
-            self.persistence.save_app_data(&guard)?;
-            (next_visible, guard.clone())
-        };
+            next_visible
+        });
+        let updated = self.persist_latest_app_data()?;
+        self.floating_enabled.store(next_visible, Ordering::Relaxed);
 
-        apply_floating_config(
-            app,
-            updated.settings.floating_size,
-            updated.settings.floating_always_on_top,
-            updated.settings.floating_position,
-        );
+        if next_visible {
+            apply_floating_config(
+                app,
+                updated.settings.floating_size,
+                updated.settings.floating_always_on_top,
+                updated.settings.floating_position,
+            );
+        }
         set_floating_visible(app, next_visible);
 
         let snap = self.timer.snapshot();
@@ -506,9 +730,14 @@ impl AppState {
         Ok(next_visible)
     }
 
+    pub fn close_to_tray(&self) -> bool {
+        self.with_data_read(|guard| guard.settings.close_to_tray)
+    }
+
     pub fn record_floating_position(&self, x: i32, y: i32) {
-        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        guard.settings.floating_position = Some(WindowPosition { x, y });
+        self.floating_pos_x.store(x, Ordering::Release);
+        self.floating_pos_y.store(y, Ordering::Release);
+        self.floating_pos_dirty.store(true, Ordering::Release);
     }
 
     pub fn save_current_state_on_exit(&self) {
@@ -516,8 +745,7 @@ impl AppState {
         self.audio.shutdown();
         let session = self.timer.current_session();
         let _ = self.persistence.save_session(&session);
-        let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.persistence.save_app_data(&guard);
+        let _ = self.persist_latest_app_data();
     }
 
     pub fn shutdown_and_exit<R: Runtime>(&self, app: &AppHandle<R>) {

@@ -1,15 +1,24 @@
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Runtime, Size};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Runtime, Size};
 
 use crate::models::{FloatingSize, WindowPosition};
+use crate::state::AppState;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const FLOATING_WINDOW_LABEL: &str = "floating";
+
+pub fn push_timer_state_to_window<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let snapshot = state.timer.snapshot();
+        let _ = app.emit_to(label, "timer:state", &snapshot);
+    }
+}
 
 pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        push_timer_state_to_window(app, MAIN_WINDOW_LABEL);
     }
 }
 
@@ -60,6 +69,7 @@ pub fn set_floating_visible<R: Runtime>(app: &AppHandle<R>, visible: bool) {
     if let Some(win) = app.get_webview_window(FLOATING_WINDOW_LABEL) {
         if visible {
             let _ = win.show();
+            push_timer_state_to_window(app, FLOATING_WINDOW_LABEL);
         } else {
             let _ = win.hide();
         }

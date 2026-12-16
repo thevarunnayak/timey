@@ -129,7 +129,7 @@ pub fn run_app(context: tauri::Context<tauri::Wry>) {
                         return;
                     }
                     if label == MAIN_WINDOW_LABEL {
-                        let close_to_tray = state.get_app_data().settings.close_to_tray;
+                        let close_to_tray = state.close_to_tray();
                         if close_to_tray {
                             api.prevent_close();
                             let _ = window.hide();
@@ -147,6 +147,11 @@ pub fn run_app(context: tauri::Context<tauri::Wry>) {
                     let logical_x = (f64::from(pos.x) / scale).round() as i32;
                     let logical_y = (f64::from(pos.y) / scale).round() as i32;
                     state.record_floating_position(logical_x, logical_y);
+                }
+                WindowEvent::Focused(true)
+                    if label == MAIN_WINDOW_LABEL || label == FLOATING_WINDOW_LABEL =>
+                {
+                    windows::push_timer_state_to_window(app_handle, &label);
                 }
                 _ => {}
             }

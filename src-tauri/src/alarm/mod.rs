@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rodio::{Decoder, OutputStream, Sink, Source};
+use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -98,8 +98,59 @@ impl Default for AudioEngine {
     }
 }
 
+fn stop_and_release_audio(
+    active_sink: &mut Option<Sink>,
+    active_stream: &mut Option<(OutputStream, OutputStreamHandle)>,
+    stop_at: &mut Option<Instant>,
+) {
+    if let Some(sink) = active_sink.take() {
+        sink.stop();
+    }
+    drop(active_stream.take());
+    *stop_at = None;
+}
+
+fn ensure_audio_stream(
+    active_stream: &mut Option<(OutputStream, OutputStreamHandle)>,
+) -> Option<OutputStreamHandle> {
+    if let Some((_, handle)) = active_stream.as_ref() {
+        return Some(handle.clone());
+    }
+    match OutputStream::try_default() {
+        Ok((stream, handle)) => {
+            *active_stream = Some((stream, handle.clone()));
+            Some(handle)
+        }
+        Err(err) => {
+            log::warn!("Audio output device unavailable: {}", err);
+            None
+        }
+    }
+}
+
+fn create_sink_with_recovery(
+    active_stream: &mut Option<(OutputStream, OutputStreamHandle)>,
+) -> Option<Sink> {
+    let handle = ensure_audio_stream(active_stream)?;
+    if let Ok(sink) = Sink::try_new(&handle) {
+        return Some(sink);
+    }
+
+    // Re-open default output device once if the cached stream became stale (e.g. sleep/wake or device switch).
+    drop(active_stream.take());
+    let fresh_handle = ensure_audio_stream(active_stream)?;
+    match Sink::try_new(&fresh_handle) {
+        Ok(sink) => Some(sink),
+        Err(err) => {
+            log::warn!("Failed creating audio sink: {}", err);
+            drop(active_stream.take());
+            None
+        }
+    }
+}
+
 fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>) {
-    let mut active_stream: Option<OutputStream> = None;
+    let mut active_stream: Option<(OutputStream, OutputStreamHandle)> = None;
     let mut active_sink: Option<Sink> = None;
     let mut stop_at: Option<Instant> = None;
 
@@ -108,10 +159,7 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>) {
             Some(deadline) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    if let Some(sink) = active_sink.take() {
-                        sink.stop();
-                    }
-                    stop_at = None;
+                    stop_and_release_audio(&mut active_sink, &mut active_stream, &mut stop_at);
                     Duration::from_secs(3600)
                 } else {
                     deadline.saturating_duration_since(now)
@@ -124,10 +172,7 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>) {
             match rx.recv_timeout(timeout) {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(sink) = active_sink.take() {
-                        sink.stop();
-                    }
-                    stop_at = None;
+                    stop_and_release_audio(&mut active_sink, &mut active_stream, &mut stop_at);
                     None
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -153,61 +198,33 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>) {
                     }
                     stop_at = None;
 
-                    if active_stream.is_none() {
-                        match OutputStream::try_default() {
-                            Ok((stream, _handle)) => {
-                                active_stream = Some(stream);
-                            }
-                            Err(err) => {
-                                log::warn!("Audio output device unavailable: {}", err);
-                                continue;
-                            }
-                        }
-                    }
-
-                    let stream_handle = match OutputStream::try_default() {
-                        Ok((stream, handle)) => {
-                            active_stream = Some(stream);
-                            handle
-                        }
-                        Err(err) => {
-                            log::warn!("Audio stream open failed: {}", err);
-                            continue;
-                        }
-                    };
-
-                    match Sink::try_new(&stream_handle) {
-                        Ok(sink) => {
-                            sink.set_volume(f32::from(volume) / 100.0);
-                            if append_audio_source(
-                                &sink,
-                                &sound_id,
-                                custom_path.as_deref(),
-                                loop_playback,
-                            ) {
-                                sink.play();
-                                active_sink = Some(sink);
-                                stop_at = Some(
-                                    Instant::now() + Duration::from_secs(u64::from(duration_secs)),
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            log::warn!("Failed creating audio sink: {}", err);
+                    if let Some(sink) = create_sink_with_recovery(&mut active_stream) {
+                        sink.set_volume(f32::from(volume) / 100.0);
+                        if append_audio_source(
+                            &sink,
+                            &sound_id,
+                            custom_path.as_deref(),
+                            loop_playback,
+                        ) {
+                            sink.play();
+                            active_sink = Some(sink);
+                            stop_at = Some(
+                                Instant::now() + Duration::from_secs(u64::from(duration_secs)),
+                            );
+                        } else {
+                            stop_and_release_audio(
+                                &mut active_sink,
+                                &mut active_stream,
+                                &mut stop_at,
+                            );
                         }
                     }
                 }
                 AudioCommand::StopAll => {
-                    if let Some(sink) = active_sink.take() {
-                        sink.stop();
-                    }
-                    stop_at = None;
+                    stop_and_release_audio(&mut active_sink, &mut active_stream, &mut stop_at);
                 }
                 AudioCommand::Shutdown => {
-                    if let Some(sink) = active_sink.take() {
-                        sink.stop();
-                    }
-                    drop(active_stream.take());
+                    stop_and_release_audio(&mut active_sink, &mut active_stream, &mut stop_at);
                     break;
                 }
             }
@@ -439,5 +456,20 @@ mod tests {
         let corrupt_wav = src_dir.path().join("broken.wav");
         fs::write(&corrupt_wav, b"not a real wav file").expect("write corrupt");
         assert!(validate_and_import_audio(&corrupt_wav, dst_dir.path()).is_err());
+    }
+
+    #[test]
+    fn audio_engine_lifecycle_handles_preview_stop_and_missing_custom_file() {
+        let engine = AudioEngine::new();
+        engine.preview_sound("silent", None, 80);
+        engine.preview_sound("gentle", None, 50);
+        engine.play_alarm(
+            "custom:missing",
+            Some(PathBuf::from("/nonexistent/sound.wav")),
+            75,
+            2,
+        );
+        engine.stop();
+        engine.shutdown();
     }
 }

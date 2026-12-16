@@ -19,14 +19,82 @@ pub const TRAY_ID: &str = "main-tray";
 
 static TRAY_ICON_BYTES: &[u8] = include_bytes!("../../icons/tray-icon.png");
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedTrayState {
+    primary_label: &'static str,
+    skip_enabled: bool,
+    stop_enabled: bool,
+    sound_on: bool,
+    floating_visible: bool,
+    tooltip: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TrayUpdateMask {
+    primary_label: bool,
+    skip_enabled: bool,
+    stop_enabled: bool,
+    sound_label: bool,
+    floating_label: bool,
+    tooltip: bool,
+}
+
+impl TrayUpdateMask {
+    fn any(&self) -> bool {
+        self.primary_label
+            || self.skip_enabled
+            || self.stop_enabled
+            || self.sound_label
+            || self.floating_label
+            || self.tooltip
+    }
+}
+
+fn build_tray_state(
+    snapshot: &TimerSnapshot,
+    sound_on: bool,
+    floating_visible: bool,
+) -> CachedTrayState {
+    let active = !matches!(snapshot.status, TimerStatus::Idle | TimerStatus::Stopped);
+    CachedTrayState {
+        primary_label: primary_label(snapshot.status),
+        skip_enabled: active,
+        stop_enabled: active,
+        sound_on,
+        floating_visible,
+        tooltip: format_tooltip(snapshot),
+    }
+}
+
+fn compute_tray_diff(prev: Option<&CachedTrayState>, next: &CachedTrayState) -> TrayUpdateMask {
+    match prev {
+        None => TrayUpdateMask {
+            primary_label: true,
+            skip_enabled: true,
+            stop_enabled: true,
+            sound_label: true,
+            floating_label: true,
+            tooltip: true,
+        },
+        Some(old) => TrayUpdateMask {
+            primary_label: old.primary_label != next.primary_label,
+            skip_enabled: old.skip_enabled != next.skip_enabled,
+            stop_enabled: old.stop_enabled != next.stop_enabled,
+            sound_label: old.sound_on != next.sound_on,
+            floating_label: old.floating_visible != next.floating_visible,
+            tooltip: old.tooltip != next.tooltip,
+        },
+    }
+}
+
 pub struct TrayController {
     tray: TrayIcon,
     primary_action: MenuItem<tauri::Wry>,
-    restart_item: MenuItem<tauri::Wry>,
     skip_item: MenuItem<tauri::Wry>,
     stop_item: MenuItem<tauri::Wry>,
     sound_item: MenuItem<tauri::Wry>,
     floating_item: MenuItem<tauri::Wry>,
+    last_state: CachedTrayState,
 }
 
 pub fn init_tray(
@@ -144,11 +212,15 @@ pub fn init_tray(
     let controller = TrayController {
         tray,
         primary_action,
-        restart_item,
         skip_item,
         stop_item,
         sound_item,
         floating_item,
+        last_state: build_tray_state(
+            initial_snapshot,
+            !initial_snapshot.sound_muted,
+            floating_visible,
+        ),
     };
 
     let state = app.state::<AppState>();
@@ -163,22 +235,41 @@ pub fn update_tray(
     snapshot: &TimerSnapshot,
     sound_on: bool,
     floating_visible: bool,
-) {
-    let guard = tray_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ctrl) = guard.as_ref() else {
-        return;
+) -> bool {
+    let mut guard = tray_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ctrl) = guard.as_mut() else {
+        return false;
     };
 
-    let active = !matches!(snapshot.status, TimerStatus::Idle | TimerStatus::Stopped);
-    let _ = ctrl.primary_action.set_text(primary_label(snapshot.status));
-    let _ = ctrl.restart_item.set_enabled(true);
-    let _ = ctrl.skip_item.set_enabled(active);
-    let _ = ctrl.stop_item.set_enabled(active);
-    let _ = ctrl.sound_item.set_text(sound_label(sound_on));
-    let _ = ctrl
-        .floating_item
-        .set_text(floating_label(floating_visible));
-    let _ = ctrl.tray.set_tooltip(Some(format_tooltip(snapshot)));
+    let next = build_tray_state(snapshot, sound_on, floating_visible);
+    let diff = compute_tray_diff(Some(&ctrl.last_state), &next);
+    if !diff.any() {
+        return false;
+    }
+
+    if diff.primary_label {
+        let _ = ctrl.primary_action.set_text(next.primary_label);
+    }
+    if diff.skip_enabled {
+        let _ = ctrl.skip_item.set_enabled(next.skip_enabled);
+    }
+    if diff.stop_enabled {
+        let _ = ctrl.stop_item.set_enabled(next.stop_enabled);
+    }
+    if diff.sound_label {
+        let _ = ctrl.sound_item.set_text(sound_label(next.sound_on));
+    }
+    if diff.floating_label {
+        let _ = ctrl
+            .floating_item
+            .set_text(floating_label(next.floating_visible));
+    }
+    if diff.tooltip {
+        let _ = ctrl.tray.set_tooltip(Some(next.tooltip.clone()));
+    }
+
+    ctrl.last_state = next;
+    true
 }
 
 fn primary_label(status: TimerStatus) -> &'static str {
@@ -221,4 +312,75 @@ fn format_tooltip(snapshot: &TimerSnapshot) -> String {
         "Timey · {} — {:02}:{:02} ({})",
         snapshot.active_profile_name, mins, rem_s, state
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_snapshot(status: TimerStatus, remaining_ms: u64, sound_muted: bool) -> TimerSnapshot {
+        TimerSnapshot {
+            status,
+            active_profile_id: "focus".to_string(),
+            active_profile_name: "Deep Focus".to_string(),
+            interval_duration_ms: 1_500_000,
+            remaining_ms,
+            elapsed_ms: 1_500_000_u64.saturating_sub(remaining_ms),
+            progress: 0.5,
+            alarm_duration_secs: 10,
+            alarm_remaining_ms: 0,
+            repeat_enabled: true,
+            sound_id: "gentle".to_string(),
+            sound_muted,
+            volume: 70,
+            cycle_count: 1,
+            next_reminder_epoch_ms: Some(1_000),
+            missed_intervals_count: 0,
+        }
+    }
+
+    #[test]
+    fn tray_diff_skips_identical_state_within_same_second() {
+        let s1 = sample_snapshot(TimerStatus::Running, 60_000, false);
+        let s2 = sample_snapshot(TimerStatus::Running, 59_400, false);
+
+        let c1 = build_tray_state(&s1, true, false);
+        let c2 = build_tray_state(&s2, true, false);
+        assert_eq!(c1, c2);
+        assert!(!compute_tray_diff(Some(&c1), &c2).any());
+    }
+
+    #[test]
+    fn tray_diff_updates_only_changed_fields() {
+        let prev = build_tray_state(
+            &sample_snapshot(TimerStatus::Running, 60_000, false),
+            true,
+            false,
+        );
+
+        // Next second displayed: only tooltip changes
+        let next_tick = build_tray_state(
+            &sample_snapshot(TimerStatus::Running, 58_900, false),
+            true,
+            false,
+        );
+        let tick_diff = compute_tray_diff(Some(&prev), &next_tick);
+        assert!(tick_diff.tooltip);
+        assert!(!tick_diff.primary_label);
+        assert!(!tick_diff.skip_enabled);
+        assert!(!tick_diff.stop_enabled);
+        assert!(!tick_diff.sound_label);
+        assert!(!tick_diff.floating_label);
+
+        // Mute toggled at same second: only sound_label changes
+        let next_muted = build_tray_state(
+            &sample_snapshot(TimerStatus::Running, 60_000, true),
+            false,
+            false,
+        );
+        let mute_diff = compute_tray_diff(Some(&prev), &next_muted);
+        assert!(mute_diff.sound_label);
+        assert!(!mute_diff.tooltip);
+        assert!(!mute_diff.primary_label);
+    }
 }

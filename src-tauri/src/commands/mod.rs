@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use tauri::{AppHandle, Runtime, State};
 
 use crate::alarm::validate_and_import_audio;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::{
     AppMetadata, AppSettings, CustomSound, FloatingSize, PersistedAppData, SwitchProfileResult,
     TimerProfile, TimerSnapshot,
@@ -143,13 +143,17 @@ pub fn toggle_sound_muted<R: Runtime>(
 }
 
 #[tauri::command]
-pub fn import_custom_sound<R: Runtime>(
+pub async fn import_custom_sound<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     source_path: String,
 ) -> AppResult<CustomSound> {
-    let custom =
-        validate_and_import_audio(&PathBuf::from(source_path), &state.persistence.sounds_dir())?;
+    let sounds_dir = state.persistence.sounds_dir();
+    let custom = tauri::async_runtime::spawn_blocking(move || {
+        validate_and_import_audio(&PathBuf::from(source_path), &sounds_dir)
+    })
+    .await
+    .map_err(|err| AppError::Audio(format!("Audio import task failed: {err}")))??;
     state.register_custom_sound(&app, custom.clone())?;
     Ok(custom)
 }

@@ -35,6 +35,7 @@ interface IntervalStoreState {
   clearPendingSwitch: () => void;
   dismissMissedNotice: () => Promise<void>;
   initialize: () => Promise<() => void>;
+  syncTimerState: () => Promise<void>;
 
   startTimer: () => Promise<void>;
   pauseTimer: () => Promise<void>;
@@ -67,6 +68,25 @@ function getErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (typeof err === "string") return err;
   return "An unexpected error occurred";
+}
+
+function isSameTimerSnapshot(prev: TimerSnapshot | null, next: TimerSnapshot): boolean {
+  if (!prev) return false;
+  return (
+    prev.status === next.status &&
+    prev.remainingMs === next.remainingMs &&
+    prev.alarmRemainingMs === next.alarmRemainingMs &&
+    prev.activeProfileId === next.activeProfileId &&
+    prev.activeProfileName === next.activeProfileName &&
+    prev.intervalDurationMs === next.intervalDurationMs &&
+    prev.repeatEnabled === next.repeatEnabled &&
+    prev.soundId === next.soundId &&
+    prev.soundMuted === next.soundMuted &&
+    prev.volume === next.volume &&
+    prev.cycleCount === next.cycleCount &&
+    prev.missedIntervalsCount === next.missedIntervalsCount &&
+    prev.nextReminderEpochMs === next.nextReminderEpochMs
+  );
 }
 
 export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
@@ -124,7 +144,9 @@ export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
       });
 
       const unlistenTimer = await client.onTimerState((snapshot) => {
-        set({ timer: snapshot });
+        if (!isSameTimerSnapshot(get().timer, snapshot)) {
+          set({ timer: snapshot });
+        }
       });
       const unlistenData = await client.onAppDataUpdated((updated) => {
         set({
@@ -148,6 +170,22 @@ export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
         error: getErrorMessage(err),
       });
       return () => {};
+    }
+  },
+
+  syncTimerState: async () => {
+    const client = getIpcClient();
+    const hasMock = typeof window !== "undefined" && !!window.__INTERVAL_IPC_MOCK__;
+    if (!isTauriRuntime() && !hasMock) {
+      return;
+    }
+    try {
+      const snapshot = await client.getTimerState();
+      if (!isSameTimerSnapshot(get().timer, snapshot)) {
+        set({ timer: snapshot });
+      }
+    } catch {
+      // Non-fatal background resync; active commands surface errors explicitly.
     }
   },
 
@@ -396,21 +434,11 @@ export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
   },
 
   setFloatingAlwaysOnTop: async (alwaysOnTop) => {
-    try {
-      await getIpcClient().setFloatingAlwaysOnTop(alwaysOnTop);
-      await get().updateSettings({ floatingAlwaysOnTop: alwaysOnTop });
-    } catch (err) {
-      set({ error: getErrorMessage(err) });
-    }
+    await get().updateSettings({ floatingAlwaysOnTop: alwaysOnTop });
   },
 
   setFloatingSize: async (size) => {
-    try {
-      await getIpcClient().setFloatingSize(size);
-      await get().updateSettings({ floatingSize: size });
-    } catch (err) {
-      set({ error: getErrorMessage(err) });
-    }
+    await get().updateSettings({ floatingSize: size });
   },
 
   showMainWindow: async () => {

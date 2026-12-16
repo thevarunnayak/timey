@@ -8,8 +8,50 @@ use crate::models::{
     TimerSnapshot, TimerStatus,
 };
 
-const UI_TICK_MS: u64 = 200;
+const UI_TICK_MS: u64 = 1000;
 const SLEEP_JUMP_THRESHOLD_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EmittedUiKey {
+    status: TimerStatus,
+    active_profile_id: String,
+    interval_duration_ms: u64,
+    displayed_remaining_secs: u64,
+    displayed_alarm_secs: u64,
+    repeat_enabled: bool,
+    sound_id: String,
+    sound_muted: bool,
+    volume: u8,
+    cycle_count: u64,
+    missed_intervals_count: u32,
+}
+
+impl EmittedUiKey {
+    fn from_snapshot(snap: &TimerSnapshot) -> Self {
+        Self {
+            status: snap.status,
+            active_profile_id: snap.active_profile_id.clone(),
+            interval_duration_ms: snap.interval_duration_ms,
+            displayed_remaining_secs: snap.remaining_ms.div_ceil(1000),
+            displayed_alarm_secs: snap.alarm_remaining_ms.div_ceil(1000),
+            repeat_enabled: snap.repeat_enabled,
+            sound_id: snap.sound_id.clone(),
+            sound_muted: snap.sound_muted,
+            volume: snap.volume,
+            cycle_count: snap.cycle_count,
+            missed_intervals_count: snap.missed_intervals_count,
+        }
+    }
+}
+
+fn delay_to_next_second_boundary(remaining_ms: u64) -> Duration {
+    if remaining_ms == 0 {
+        return Duration::from_millis(UI_TICK_MS);
+    }
+    let rem_in_sec = remaining_ms % 1000;
+    let boundary_ms = if rem_in_sec == 0 { 1000 } else { rem_in_sec };
+    Duration::from_millis(boundary_ms.clamp(1, UI_TICK_MS))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEffect {
@@ -40,6 +82,7 @@ pub struct TimerCore {
     sound_enabled: bool,
     sound_muted: bool,
     sleep_wake_policy: SleepWakePolicy,
+    last_emitted_ui: Option<EmittedUiKey>,
 }
 
 impl TimerCore {
@@ -67,6 +110,7 @@ impl TimerCore {
             sound_enabled,
             sound_muted: false,
             sleep_wake_policy,
+            last_emitted_ui: None,
         }
     }
 
@@ -175,10 +219,11 @@ impl TimerCore {
         self.last_wall_ms = now_wall_ms;
 
         let snap = self.snapshot(now_mono, now_wall_ms);
-        Ok(vec![
-            EngineEffect::PersistSession(self.to_persisted_session(now_mono, now_wall_ms)),
-            EngineEffect::StateChanged(snap),
-        ])
+        let mut effects = vec![EngineEffect::PersistSession(
+            self.to_persisted_session(now_mono, now_wall_ms),
+        )];
+        self.push_state_changed_always(snap, &mut effects);
+        Ok(effects)
     }
 
     pub fn pause(&mut self, now_mono: Instant, now_wall_ms: u64) -> AppResult<Vec<EngineEffect>> {
@@ -201,10 +246,11 @@ impl TimerCore {
         self.last_wall_ms = now_wall_ms;
 
         let snap = self.snapshot(now_mono, now_wall_ms);
-        Ok(vec![
-            EngineEffect::PersistSession(self.to_persisted_session(now_mono, now_wall_ms)),
-            EngineEffect::StateChanged(snap),
-        ])
+        let mut effects = vec![EngineEffect::PersistSession(
+            self.to_persisted_session(now_mono, now_wall_ms),
+        )];
+        self.push_state_changed_always(snap, &mut effects);
+        Ok(effects)
     }
 
     pub fn resume(&mut self, now_mono: Instant, now_wall_ms: u64) -> AppResult<Vec<EngineEffect>> {
@@ -222,10 +268,11 @@ impl TimerCore {
         self.last_wall_ms = now_wall_ms;
 
         let snap = self.snapshot(now_mono, now_wall_ms);
-        Ok(vec![
-            EngineEffect::PersistSession(self.to_persisted_session(now_mono, now_wall_ms)),
-            EngineEffect::StateChanged(snap),
-        ])
+        let mut effects = vec![EngineEffect::PersistSession(
+            self.to_persisted_session(now_mono, now_wall_ms),
+        )];
+        self.push_state_changed_always(snap, &mut effects);
+        Ok(effects)
     }
 
     pub fn restart(&mut self, now_mono: Instant, now_wall_ms: u64) -> AppResult<Vec<EngineEffect>> {
@@ -247,9 +294,8 @@ impl TimerCore {
         effects.push(EngineEffect::PersistSession(
             self.to_persisted_session(now_mono, now_wall_ms),
         ));
-        effects.push(EngineEffect::StateChanged(
-            self.snapshot(now_mono, now_wall_ms),
-        ));
+        let snap = self.snapshot(now_mono, now_wall_ms);
+        self.push_state_changed_always(snap, &mut effects);
         Ok(effects)
     }
 
@@ -277,9 +323,8 @@ impl TimerCore {
         effects.push(EngineEffect::PersistSession(
             self.to_persisted_session(now_mono, now_wall_ms),
         ));
-        effects.push(EngineEffect::StateChanged(
-            self.snapshot(now_mono, now_wall_ms),
-        ));
+        let snap = self.snapshot(now_mono, now_wall_ms);
+        self.push_state_changed_always(snap, &mut effects);
         Ok(effects)
     }
 
@@ -309,9 +354,8 @@ impl TimerCore {
         effects.push(EngineEffect::PersistSession(
             self.to_persisted_session(now_mono, now_wall_ms),
         ));
-        effects.push(EngineEffect::StateChanged(
-            self.snapshot(now_mono, now_wall_ms),
-        ));
+        let snap = self.snapshot(now_mono, now_wall_ms);
+        self.push_state_changed_always(snap, &mut effects);
         Ok(effects)
     }
 
@@ -335,9 +379,8 @@ impl TimerCore {
         effects.push(EngineEffect::PersistSession(
             self.to_persisted_session(now_mono, now_wall_ms),
         ));
-        effects.push(EngineEffect::StateChanged(
-            self.snapshot(now_mono, now_wall_ms),
-        ));
+        let snap = self.snapshot(now_mono, now_wall_ms);
+        self.push_state_changed_always(snap, &mut effects);
         Ok(effects)
     }
 
@@ -356,7 +399,9 @@ impl TimerCore {
 
     pub fn acknowledge_missed(&mut self, now_mono: Instant, now_wall_ms: u64) -> TimerSnapshot {
         self.missed_intervals_count = 0;
-        self.snapshot(now_mono, now_wall_ms)
+        let snap = self.snapshot(now_mono, now_wall_ms);
+        self.last_emitted_ui = Some(EmittedUiKey::from_snapshot(&snap));
+        snap
     }
 
     pub fn apply_profile(
@@ -385,9 +430,8 @@ impl TimerCore {
                 self.to_persisted_session(now_mono, now_wall_ms),
             ));
         }
-        effects.push(EngineEffect::StateChanged(
-            self.snapshot(now_mono, now_wall_ms),
-        ));
+        let snap = self.snapshot(now_mono, now_wall_ms);
+        self.push_state_changed_always(snap, &mut effects);
         effects
     }
 
@@ -416,9 +460,10 @@ impl TimerCore {
                 self.status = TimerStatus::Paused;
                 self.remaining_ms = session.remaining_ms.min(self.interval_duration_ms).max(1);
                 self.interval_deadline = None;
-                vec![EngineEffect::StateChanged(
-                    self.snapshot(now_mono, now_wall_ms),
-                )]
+                let mut effects = Vec::new();
+                let snap = self.snapshot(now_mono, now_wall_ms);
+                self.push_state_changed_always(snap, &mut effects);
+                effects
             }
             TimerStatus::Running | TimerStatus::Alarm => {
                 if session.status == TimerStatus::Alarm && !self.profile.repeat_enabled {
@@ -433,9 +478,10 @@ impl TimerCore {
                         Some(now_mono + Duration::from_millis(self.remaining_ms));
                     self.last_monotonic = now_mono;
                     self.last_wall_ms = now_wall_ms;
-                    vec![EngineEffect::StateChanged(
-                        self.snapshot(now_mono, now_wall_ms),
-                    )]
+                    let mut effects = Vec::new();
+                    let snap = self.snapshot(now_mono, now_wall_ms);
+                    self.push_state_changed_always(snap, &mut effects);
+                    effects
                 } else {
                     let overflow_ms = elapsed_ms - session.remaining_ms;
                     self.handle_missed_intervals(overflow_ms, now_mono, now_wall_ms)
@@ -515,9 +561,8 @@ impl TimerCore {
                 } else {
                     self.remaining_ms =
                         deadline.saturating_duration_since(now_mono).as_millis() as u64;
-                    effects.push(EngineEffect::StateChanged(
-                        self.snapshot(now_mono, now_wall_ms),
-                    ));
+                    let snap = self.snapshot(now_mono, now_wall_ms);
+                    self.push_state_changed_if_needed(snap, &mut effects);
                 }
             }
         } else if self.status == TimerStatus::Alarm {
@@ -540,9 +585,8 @@ impl TimerCore {
                 if let Some(id) = self.interval_deadline {
                     self.remaining_ms = id.saturating_duration_since(now_mono).as_millis() as u64;
                 }
-                effects.push(EngineEffect::StateChanged(
-                    self.snapshot(now_mono, now_wall_ms),
-                ));
+                let snap = self.snapshot(now_mono, now_wall_ms);
+                self.push_state_changed_if_needed(snap, &mut effects);
             }
         }
 
@@ -557,11 +601,19 @@ impl TimerCore {
         let mut has_deadline = false;
 
         if let Some(id) = self.interval_deadline {
-            min_delay = min_delay.min(id.saturating_duration_since(now_mono));
+            let rem_dur = id.saturating_duration_since(now_mono);
+            let rem_ms = rem_dur.as_millis() as u64;
+            min_delay = min_delay
+                .min(rem_dur)
+                .min(delay_to_next_second_boundary(rem_ms));
             has_deadline = true;
         }
         if let Some(ad) = self.alarm_deadline {
-            min_delay = min_delay.min(ad.saturating_duration_since(now_mono));
+            let rem_dur = ad.saturating_duration_since(now_mono);
+            let rem_ms = rem_dur.as_millis() as u64;
+            min_delay = min_delay
+                .min(rem_dur)
+                .min(delay_to_next_second_boundary(rem_ms));
             has_deadline = true;
         }
 
@@ -569,6 +621,23 @@ impl TimerCore {
             Some(min_delay)
         } else {
             None
+        }
+    }
+
+    fn push_state_changed_always(&mut self, snap: TimerSnapshot, effects: &mut Vec<EngineEffect>) {
+        self.last_emitted_ui = Some(EmittedUiKey::from_snapshot(&snap));
+        effects.push(EngineEffect::StateChanged(snap));
+    }
+
+    fn push_state_changed_if_needed(
+        &mut self,
+        snap: TimerSnapshot,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        let key = EmittedUiKey::from_snapshot(&snap);
+        if self.last_emitted_ui.as_ref() != Some(&key) {
+            self.last_emitted_ui = Some(key);
+            effects.push(EngineEffect::StateChanged(snap));
         }
     }
 
@@ -603,14 +672,15 @@ impl TimerCore {
         }
 
         let snap = self.snapshot(now_mono, now_wall_ms);
-        vec![
+        let mut effects = vec![
             EngineEffect::PersistSession(self.to_persisted_session(now_mono, now_wall_ms)),
             EngineEffect::AlarmStarted {
                 snapshot: snap.clone(),
                 profile: self.profile.clone(),
             },
-            EngineEffect::StateChanged(snap),
-        ]
+        ];
+        self.push_state_changed_always(snap, &mut effects);
+        effects
     }
 
     fn finish_alarm(&mut self, now_mono: Instant, now_wall_ms: u64) -> Vec<EngineEffect> {
@@ -633,11 +703,12 @@ impl TimerCore {
         }
 
         let snap = self.snapshot(now_mono, now_wall_ms);
-        vec![
+        let mut effects = vec![
             EngineEffect::AlarmStopped,
             EngineEffect::PersistSession(self.to_persisted_session(now_mono, now_wall_ms)),
-            EngineEffect::StateChanged(snap),
-        ]
+        ];
+        self.push_state_changed_always(snap, &mut effects);
+        effects
     }
 
     fn handle_missed_intervals(
@@ -668,7 +739,7 @@ impl TimerCore {
                         missed_count, self.profile.name
                     )
                 };
-                vec![
+                let mut effects = vec![
                     EngineEffect::AlarmStopped,
                     EngineEffect::MissedInterval(MissedIntervalNotice {
                         missed_count,
@@ -676,8 +747,10 @@ impl TimerCore {
                         message: msg,
                     }),
                     EngineEffect::PersistSession(self.to_persisted_session(now_mono, now_wall_ms)),
-                    EngineEffect::StateChanged(self.snapshot(now_mono, now_wall_ms)),
-                ]
+                ];
+                let snap = self.snapshot(now_mono, now_wall_ms);
+                self.push_state_changed_always(snap, &mut effects);
+                effects
             }
             SleepWakePolicy::SkipMissed => {
                 self.cycle_count = self.cycle_count.saturating_add(u64::from(missed_count));
@@ -691,11 +764,13 @@ impl TimerCore {
                 self.remaining_ms = next_rem;
                 self.missed_intervals_count = 0;
                 self.interval_deadline = Some(now_mono + Duration::from_millis(next_rem));
-                vec![
+                let mut effects = vec![
                     EngineEffect::AlarmStopped,
                     EngineEffect::PersistSession(self.to_persisted_session(now_mono, now_wall_ms)),
-                    EngineEffect::StateChanged(self.snapshot(now_mono, now_wall_ms)),
-                ]
+                ];
+                let snap = self.snapshot(now_mono, now_wall_ms);
+                self.push_state_changed_always(snap, &mut effects);
+                effects
             }
             SleepWakePolicy::RestartFresh => {
                 self.cycle_count = self.cycle_count.saturating_add(u64::from(missed_count));
@@ -703,11 +778,13 @@ impl TimerCore {
                 self.remaining_ms = interval;
                 self.missed_intervals_count = 0;
                 self.interval_deadline = Some(now_mono + Duration::from_millis(interval));
-                vec![
+                let mut effects = vec![
                     EngineEffect::AlarmStopped,
                     EngineEffect::PersistSession(self.to_persisted_session(now_mono, now_wall_ms)),
-                    EngineEffect::StateChanged(self.snapshot(now_mono, now_wall_ms)),
-                ]
+                ];
+                let snap = self.snapshot(now_mono, now_wall_ms);
+                self.push_state_changed_always(snap, &mut effects);
+                effects
             }
         }
     }
@@ -863,7 +940,9 @@ impl TimerEngine {
         let snap = {
             let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
             guard.set_sound_config(sound_enabled, sound_muted);
-            guard.snapshot(Instant::now(), now_epoch_ms())
+            let snap = guard.snapshot(Instant::now(), now_epoch_ms());
+            guard.last_emitted_ui = Some(EmittedUiKey::from_snapshot(&snap));
+            snap
         };
         self.handler
             .handle_effects(vec![EngineEffect::StateChanged(snap)]);
@@ -1193,5 +1272,79 @@ mod tests {
         let snap = fresh_core.snapshot(t0 + Duration::from_millis(200), w0 + 150_000);
         assert_eq!(snap.status, TimerStatus::Running);
         assert_eq!(snap.remaining_ms, 60_000);
+    }
+
+    #[test]
+    fn tick_emits_state_only_when_displayed_second_changes() {
+        let t0 = Instant::now();
+        let w0 = 2_000_000;
+        let mut core = TimerCore::new(
+            sample_profile(5, 2, false),
+            true,
+            SleepWakePolicy::NotifyOnce,
+            t0,
+            w0,
+        );
+        core.start(t0, w0).expect("start");
+
+        // Sub-second ticks within the same displayed ceiling second (5s: 4001..=5000ms) emit 0 StateChanged
+        let e1 = core.tick(t0 + Duration::from_millis(200), w0 + 200);
+        assert!(e1.is_empty(), "expected no emit at 4800ms (still 5s)");
+        let e2 = core.tick(t0 + Duration::from_millis(900), w0 + 900);
+        assert!(e2.is_empty(), "expected no emit at 4100ms (still 5s)");
+
+        // Crossing into 4000ms (4s displayed) emits exactly one StateChanged
+        let e3 = core.tick(t0 + Duration::from_millis(1000), w0 + 1000);
+        assert_eq!(
+            e3.iter()
+                .filter(|e| matches!(e, EngineEffect::StateChanged(_)))
+                .count(),
+            1
+        );
+
+        // Next wake delay aligns to second boundary and never overshoots completion deadline
+        let wake = core.next_wake_delay(t0 + Duration::from_millis(1250));
+        assert_eq!(wake, Some(Duration::from_millis(750)));
+    }
+
+    #[test]
+    fn timer_accuracy_unaffected_by_1hz_ui_ticks() {
+        let t0 = Instant::now();
+        let w0 = 3_000_000;
+        let mut core = TimerCore::new(
+            sample_profile(10, 3, true),
+            true,
+            SleepWakePolicy::NotifyOnce,
+            t0,
+            w0,
+        );
+        core.start(t0, w0).expect("start");
+
+        // Advance in 1s UI ticks up to 9s; alarm must NOT fire early
+        for sec in 1..10 {
+            let eff = core.tick(t0 + Duration::from_secs(sec), w0 + sec * 1_000);
+            assert!(
+                !eff.iter()
+                    .any(|e| matches!(e, EngineEffect::AlarmStarted { .. })),
+                "alarm fired early at {sec}s"
+            );
+        }
+
+        // Fires accurately at exact 10s deadline
+        let alarm_eff = core.tick(t0 + Duration::from_secs(10), w0 + 10_000);
+        assert!(alarm_eff
+            .iter()
+            .any(|e| matches!(e, EngineEffect::AlarmStarted { .. })));
+
+        // Alarm stops accurately at exact 13s deadline
+        let stop_eff = core.tick(t0 + Duration::from_secs(13), w0 + 13_000);
+        assert!(stop_eff
+            .iter()
+            .any(|e| matches!(e, EngineEffect::AlarmStopped)));
+        assert_eq!(
+            core.snapshot(t0 + Duration::from_secs(13), w0 + 13_000)
+                .status,
+            TimerStatus::Running
+        );
     }
 }

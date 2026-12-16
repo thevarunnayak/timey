@@ -28,14 +28,18 @@ fn invoke_cmd<T: serde::de::DeserializeOwned>(
     .unwrap_or_else(|e| panic!("deserialize '{}' failed: {:?}", cmd, e))
 }
 
-#[test]
-fn managed_state_is_available_to_all_timer_commands_upon_window_creation() {
-    let dir = tempdir().expect("tempdir");
+fn build_mock_app(dir: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
     let app = configure_invoke_handler(tauri::test::mock_builder())
         .build(tauri::generate_context!())
         .expect("mock build");
+    init_managed_state(&app, dir.to_path_buf()).expect("init managed state");
+    app
+}
 
-    init_managed_state(&app, dir.path().to_path_buf()).expect("init managed state");
+#[test]
+fn managed_state_is_available_to_all_timer_commands_upon_window_creation() {
+    let dir = tempdir().expect("tempdir");
+    let app = build_mock_app(dir.path());
 
     let webview = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
         .build()
@@ -69,4 +73,59 @@ fn managed_state_is_available_to_all_timer_commands_upon_window_creation() {
     let reset: TimerSnapshot = invoke_cmd(&webview, "timer_reset");
     assert_eq!(reset.status, TimerStatus::Idle);
     assert_eq!(reset.cycle_count, 0);
+}
+
+#[test]
+fn hidden_floating_window_receives_fresh_state_when_shown() {
+    use std::sync::{Arc, Mutex};
+    use tauri::{Listener, Manager};
+
+    let dir = tempdir().expect("tempdir");
+    let app = build_mock_app(dir.path());
+
+    let main_win = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+        .visible(true)
+        .build()
+        .expect("build main mock webview");
+    let floating_win =
+        tauri::WebviewWindowBuilder::new(&app, "floating", tauri::WebviewUrl::default())
+            .visible(false)
+            .build()
+            .expect("build hidden floating mock webview");
+
+    let floating_events: Arc<Mutex<Vec<TimerSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&floating_events);
+    floating_win.listen("timer:state", move |event| {
+        if let Ok(snap) = serde_json::from_str::<TimerSnapshot>(event.payload()) {
+            captured.lock().expect("lock").push(snap);
+        }
+    });
+
+    // Start timer while floating window is hidden; hidden floating window receives 0 tick events
+    let _: TimerSnapshot = invoke_cmd(&main_win, "timer_start");
+    assert_eq!(
+        floating_events.lock().expect("lock").len(),
+        0,
+        "hidden floating window should not receive timer:state updates"
+    );
+
+    // Show floating window -> receives fresh running snapshot directly
+    let visible: bool = invoke_cmd(&main_win, "toggle_floating_window");
+    assert!(visible);
+    let received = floating_events.lock().expect("lock");
+    assert!(
+        !received.is_empty(),
+        "newly shown floating window should receive fresh timer:state"
+    );
+    assert_eq!(received.last().expect("last").status, TimerStatus::Running);
+    drop(received);
+
+    // Record dragged position cleanly via AppState and verify persistence
+    let state = app.state::<timey_lib::state::AppState>();
+    state.record_floating_position(320, 180);
+    let data = state.get_app_data();
+    assert_eq!(
+        data.settings.floating_position.map(|p| (p.x, p.y)),
+        Some((320, 180))
+    );
 }

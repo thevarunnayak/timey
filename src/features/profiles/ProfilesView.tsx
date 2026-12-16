@@ -9,7 +9,7 @@ import { ProfileEditorModal } from "./ProfileEditorModal";
 
 export function ProfilesView() {
   const appData = useIntervalStore((s) => s.appData);
-  const timer = useIntervalStore((s) => s.timer);
+  const intervalDurationMs = useIntervalStore((s) => s.timer?.intervalDurationMs ?? null);
   const requestSwitchProfile = useIntervalStore((s) => s.requestSwitchProfile);
   const requestQuickDuration = useIntervalStore((s) => s.requestQuickDuration);
   const upsertProfile = useIntervalStore((s) => s.upsertProfile);
@@ -18,7 +18,7 @@ export function ProfilesView() {
   const [editingProfile, setEditingProfile] = useState<TimerProfile | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
 
-  if (!appData || !timer) return null;
+  if (!appData || intervalDurationMs === null) return null;
 
   const openCreate = () => {
     setEditingProfile(null);
@@ -55,7 +55,7 @@ export function ProfilesView() {
           </span>
           <div className="flex items-center gap-1.5">
             {DURATION_PRESET_MINUTES.map((mins) => {
-              const active = Math.round(timer.intervalDurationMs / 1000) === mins * 60;
+              const active = Math.round(intervalDurationMs / 1000) === mins * 60;
               return (
                 <Button
                   key={mins}

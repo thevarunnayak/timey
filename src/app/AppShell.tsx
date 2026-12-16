@@ -34,15 +34,10 @@ export function AppShell() {
   const route = useIntervalStore((s) => s.route);
   const setRoute = useIntervalStore((s) => s.setRoute);
   const appData = useIntervalStore((s) => s.appData);
-  const timer = useIntervalStore((s) => s.timer);
+  const syncTimerState = useIntervalStore((s) => s.syncTimerState);
   const pendingSwitch = useIntervalStore((s) => s.pendingSwitch);
   const clearPendingSwitch = useIntervalStore((s) => s.clearPendingSwitch);
   const confirmPendingSwitch = useIntervalStore((s) => s.confirmPendingSwitch);
-  const startTimer = useIntervalStore((s) => s.startTimer);
-  const pauseTimer = useIntervalStore((s) => s.pauseTimer);
-  const resumeTimer = useIntervalStore((s) => s.resumeTimer);
-  const restartTimer = useIntervalStore((s) => s.restartTimer);
-  const skipTimer = useIntervalStore((s) => s.skipTimer);
 
   useThemeSync(appData?.settings.theme, appData?.settings.accentColor);
 
@@ -64,7 +59,22 @@ export function AppShell() {
     };
   }, [initialize]);
 
-  // Local keyboard shortcuts on main timer view
+  // Refresh authoritative backend snapshot whenever a hidden/unfocused window becomes visible
+  useEffect(() => {
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        void syncTimerState();
+      }
+    };
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    return () => {
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+    };
+  }, [syncTimerState]);
+
+  // Local keyboard shortcuts on main timer view (registered once without re-attaching per tick)
   useEffect(() => {
     if (isFloating) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -73,16 +83,30 @@ export function AppShell() {
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
         return;
       }
-      if (route !== "timer" || !timer || !appData?.settings.onboardingCompleted) {
+      const {
+        route: currentRoute,
+        timer: currentTimer,
+        appData: currentAppData,
+        pauseTimer,
+        resumeTimer,
+        startTimer,
+        restartTimer,
+        skipTimer,
+      } = useIntervalStore.getState();
+      if (
+        currentRoute !== "timer" ||
+        !currentTimer ||
+        !currentAppData?.settings.onboardingCompleted
+      ) {
         return;
       }
       if (e.code === "Space") {
         e.preventDefault();
-        if (timer.status === "running") {
+        if (currentTimer.status === "running") {
           void pauseTimer();
-        } else if (timer.status === "paused") {
+        } else if (currentTimer.status === "paused") {
           void resumeTimer();
-        } else if (timer.status === "idle" || timer.status === "stopped") {
+        } else if (currentTimer.status === "idle" || currentTimer.status === "stopped") {
           void startTimer();
         }
       } else if (
@@ -97,25 +121,15 @@ export function AppShell() {
         !e.metaKey &&
         !e.ctrlKey &&
         !e.altKey &&
-        timer.status !== "idle" &&
-        timer.status !== "stopped"
+        currentTimer.status !== "idle" &&
+        currentTimer.status !== "stopped"
       ) {
         void skipTimer();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    isFloating,
-    route,
-    timer,
-    appData?.settings.onboardingCompleted,
-    pauseTimer,
-    resumeTimer,
-    startTimer,
-    restartTimer,
-    skipTimer,
-  ]);
+  }, [isFloating]);
 
   if (isFloating) {
     return <FloatingTimerView />;
