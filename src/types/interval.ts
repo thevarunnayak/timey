@@ -1,4 +1,8 @@
 export type TimerStatus = "idle" | "running" | "paused" | "alarm" | "stopped";
+export type SessionSource = "manual" | "schedule";
+export type ScheduleWeekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+export type ScheduleStatus =
+  "disabled" | "waiting" | "active" | "paused" | "completedToday" | "skippedToday";
 
 export type ThemePreference = "system" | "light" | "dark";
 export type AccentColor = "slate" | "teal" | "amber" | "rose" | "mono";
@@ -24,6 +28,7 @@ export interface TimerSnapshot {
   cycleCount: number;
   nextReminderEpochMs: number | null;
   missedIntervalsCount: number;
+  sessionSource: SessionSource;
 }
 
 export interface TimerProfile {
@@ -84,12 +89,41 @@ export interface AppSettings {
   shortcuts: ShortcutConfig;
 }
 
+export interface DailySchedule {
+  enabled: boolean;
+  startMinutesLocal: number;
+  endMinutesLocal: number;
+  intervalMinutes: number;
+  daysOfWeek: ScheduleWeekday[];
+  skippedDate: string | null;
+  paused: boolean;
+}
+
+export interface ScheduleRuntimeSnapshot {
+  status: ScheduleStatus;
+  sessionSource: SessionSource;
+  manualPrecedence: boolean;
+  localDate: string;
+  windowStartEpochMs: number | null;
+  windowEndEpochMs: number | null;
+  nextReminderEpochMs: number | null;
+  nextActivationEpochMs: number | null;
+  paused: boolean;
+  skippedToday: boolean;
+}
+
+export interface DailyScheduleState {
+  schedule: DailySchedule;
+  runtime: ScheduleRuntimeSnapshot;
+}
+
 export interface PersistedAppData {
   schemaVersion: number;
   settings: AppSettings;
   profiles: TimerProfile[];
   activeProfileId: string;
   customSounds: CustomSound[];
+  dailySchedule: DailySchedule;
 }
 
 export interface SwitchProfileResult {
@@ -125,3 +159,19 @@ export const BUILT_IN_SOUNDS: ReadonlyArray<{
 ];
 
 export const DURATION_PRESET_MINUTES = [15, 30, 45, 60] as const;
+
+export const SCHEDULE_INTERVAL_PRESET_MINUTES = [15, 20, 30, 45, 60] as const;
+
+export const SCHEDULE_WEEKDAYS: ReadonlyArray<{
+  id: ScheduleWeekday;
+  shortLabel: string;
+  label: string;
+}> = [
+  { id: "mon", shortLabel: "Mon", label: "Monday" },
+  { id: "tue", shortLabel: "Tue", label: "Tuesday" },
+  { id: "wed", shortLabel: "Wed", label: "Wednesday" },
+  { id: "thu", shortLabel: "Thu", label: "Thursday" },
+  { id: "fri", shortLabel: "Fri", label: "Friday" },
+  { id: "sat", shortLabel: "Sat", label: "Saturday" },
+  { id: "sun", shortLabel: "Sun", label: "Sunday" },
+];

@@ -7,6 +7,12 @@ use crate::state::AppState;
 use crate::windows::toggle_main_window;
 
 pub fn sync_autostart<R: Runtime>(app: &AppHandle<R>, enabled: bool) {
+    if app
+        .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+        .is_none()
+    {
+        return;
+    }
     let manager = app.autolaunch();
     let current = manager.is_enabled().unwrap_or(false);
     if current == enabled {
@@ -23,6 +29,12 @@ pub fn sync_autostart<R: Runtime>(app: &AppHandle<R>, enabled: bool) {
 }
 
 pub fn sync_global_shortcuts<R: Runtime>(app: &AppHandle<R>, shortcuts: &ShortcutConfig) {
+    if app
+        .try_state::<tauri_plugin_global_shortcut::GlobalShortcut<R>>()
+        .is_none()
+    {
+        return;
+    }
     let gs = app.global_shortcut();
     if let Err(err) = gs.unregister_all() {
         log::warn!("Failed clearing existing global shortcuts: {}", err);

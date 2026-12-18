@@ -336,6 +336,7 @@ mod tests {
             cycle_count: 1,
             next_reminder_epoch_ms: Some(1_000),
             missed_intervals_count: 0,
+            session_source: crate::models::SessionSource::Manual,
         }
     }
 

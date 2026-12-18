@@ -5,8 +5,8 @@ use tauri::{AppHandle, Runtime, State};
 use crate::alarm::validate_and_import_audio;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AppMetadata, AppSettings, CustomSound, FloatingSize, PersistedAppData, SwitchProfileResult,
-    TimerProfile, TimerSnapshot,
+    AppMetadata, AppSettings, CustomSound, DailySchedule, DailyScheduleState, FloatingSize,
+    PersistedAppData, SwitchProfileResult, TimerProfile, TimerSnapshot,
 };
 use crate::state::{resolve_custom_sound_path, AppState};
 use crate::windows::{apply_floating_config, show_main_window as show_main_win};
@@ -118,8 +118,9 @@ pub fn apply_quick_duration<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     interval_seconds: u32,
+    force: Option<bool>,
 ) -> AppResult<SwitchProfileResult> {
-    state.apply_quick_duration(&app, interval_seconds)
+    state.apply_quick_duration(&app, interval_seconds, force.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -222,4 +223,44 @@ pub fn show_main_window<R: Runtime>(app: AppHandle<R>) {
 #[tauri::command]
 pub fn quit_app<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) {
     state.shutdown_and_exit(&app);
+}
+
+#[tauri::command]
+pub fn get_schedule_state(state: State<'_, AppState>) -> DailyScheduleState {
+    state.get_schedule_state()
+}
+
+#[tauri::command]
+pub fn update_daily_schedule<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    schedule: DailySchedule,
+) -> AppResult<DailyScheduleState> {
+    state.update_daily_schedule(&app, schedule)
+}
+
+#[tauri::command]
+pub fn set_daily_schedule_enabled<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<DailyScheduleState> {
+    state.set_daily_schedule_enabled(&app, enabled)
+}
+
+#[tauri::command]
+pub fn set_daily_schedule_paused<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    paused: bool,
+) -> AppResult<DailyScheduleState> {
+    state.set_daily_schedule_paused(&app, paused)
+}
+
+#[tauri::command]
+pub fn skip_daily_schedule_today<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+) -> AppResult<DailyScheduleState> {
+    state.skip_daily_schedule_today(&app)
 }

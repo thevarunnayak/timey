@@ -6,6 +6,7 @@ import { ConfirmModal } from "../../components/ui/ConfirmModal";
 import { CustomDurationInput } from "../../components/ui/CustomDurationInput";
 import { Slider } from "../../components/ui/Slider";
 import { Switch } from "../../components/ui/Switch";
+import { DailySchedulePanel } from "./DailySchedulePanel";
 import { useIntervalStore } from "../../stores/intervalStore";
 import {
   BUILT_IN_SOUNDS,
@@ -15,10 +16,17 @@ import {
 } from "../../types/interval";
 
 type SettingsTab =
-  "general" | "timer" | "sound" | "notifications" | "appearance" | "shortcuts";
+  | "general"
+  | "schedule"
+  | "timer"
+  | "sound"
+  | "notifications"
+  | "appearance"
+  | "shortcuts";
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "general", label: "General" },
+  { id: "schedule", label: "Schedule" },
   { id: "timer", label: "Timer" },
   { id: "sound", label: "Sound" },
   { id: "notifications", label: "Alerts" },
@@ -150,6 +158,8 @@ export function SettingsView() {
           </div>
         </Card>
       )}
+
+      {activeTab === "schedule" && <DailySchedulePanel />}
 
       {activeTab === "timer" && activeProfile && (
         <Card className="space-y-4">

@@ -3,6 +3,8 @@ import type {
   AppMetadata,
   AppSettings,
   CustomSound,
+  DailySchedule,
+  DailyScheduleState,
   MissedIntervalNotice,
   PersistedAppData,
   TimerProfile,
@@ -14,6 +16,15 @@ export function createDefaultMockAppData(onboardingCompleted = true): PersistedA
     schemaVersion: 1,
     activeProfileId: "deep-work",
     customSounds: [],
+    dailySchedule: {
+      enabled: false,
+      startMinutesLocal: 600,
+      endMinutesLocal: 900,
+      intervalMinutes: 15,
+      daysOfWeek: ["mon", "tue", "wed", "thu", "fri"],
+      skippedDate: null,
+      paused: false,
+    },
     settings: {
       theme: "system",
       accentColor: "slate",
@@ -106,17 +117,57 @@ export function createMockIpcClient(options?: {
     cycleCount: options?.initialStatus === "alarm" ? 1 : 0,
     nextReminderEpochMs: null,
     missedIntervalsCount: 0,
+    sessionSource: "manual",
+  };
+
+  const todayStr = "2026-12-16";
+  const buildScheduleState = (): DailyScheduleState => {
+    const sched = appData.dailySchedule;
+    const isSkipped = sched.skippedDate === todayStr;
+    const manualActive =
+      timer.sessionSource === "manual" &&
+      (timer.status === "running" ||
+        timer.status === "paused" ||
+        timer.status === "alarm");
+    const status = !sched.enabled
+      ? "disabled"
+      : isSkipped
+        ? "skippedToday"
+        : sched.paused
+          ? "paused"
+          : "active";
+    return {
+      schedule: structuredClone(sched),
+      runtime: {
+        status,
+        sessionSource: timer.sessionSource,
+        manualPrecedence: sched.enabled && !isSkipped && !sched.paused && manualActive,
+        localDate: todayStr,
+        windowStartEpochMs: sched.enabled ? 1_765_879_200_000 : null,
+        windowEndEpochMs: sched.enabled ? 1_765_897_200_000 : null,
+        nextReminderEpochMs:
+          status === "active" ? Date.now() + sched.intervalMinutes * 60_000 : null,
+        nextActivationEpochMs: status === "skippedToday" ? 1_765_965_600_000 : null,
+        paused: sched.paused,
+        skippedToday: isSkipped,
+      },
+    };
   };
 
   const timerListeners = new Set<(s: TimerSnapshot) => void>();
   const dataListeners = new Set<(d: PersistedAppData) => void>();
   const missedListeners = new Set<(n: MissedIntervalNotice) => void>();
+  const scheduleListeners = new Set<(s: DailyScheduleState) => void>();
 
   const emitTimer = () => {
     for (const fn of timerListeners) fn({ ...timer });
   };
   const emitData = () => {
     for (const fn of dataListeners) fn(structuredClone(appData));
+  };
+  const emitSchedule = () => {
+    const next = buildScheduleState();
+    for (const fn of scheduleListeners) fn(next);
   };
 
   const syncTimerToProfile = (reset: boolean) => {
@@ -292,12 +343,12 @@ export function createMockIpcClient(options?: {
         timer: { ...timer },
       };
     },
-    applyQuickDuration: async (intervalSeconds: number) => {
+    applyQuickDuration: async (intervalSeconds: number, force = false) => {
       const active =
         timer.status === "running" ||
         timer.status === "paused" ||
         timer.status === "alarm";
-      if (active) {
+      if (active && !force) {
         return {
           switched: false,
           requiresConfirmation: true,
@@ -307,9 +358,27 @@ export function createMockIpcClient(options?: {
       }
       const p = activeProfile();
       p.intervalSeconds = intervalSeconds;
-      syncTimerToProfile(true);
+      const ms = intervalSeconds * 1000;
+      timer = {
+        ...timer,
+        sessionSource: "manual",
+        activeProfileId: p.id,
+        activeProfileName: p.name,
+        intervalDurationMs: ms,
+        remainingMs: ms,
+        elapsedMs: 0,
+        progress: 0,
+        alarmDurationSecs: p.alarmDurationSecs,
+        alarmRemainingMs: 0,
+        repeatEnabled: p.repeatEnabled,
+        soundId: p.soundId,
+        volume: p.volume,
+        status: force ? "running" : "idle",
+        nextReminderEpochMs: force ? Date.now() + ms : null,
+      };
       emitTimer();
       emitData();
+      emitSchedule();
       return {
         switched: true,
         requiresConfirmation: false,
@@ -348,6 +417,98 @@ export function createMockIpcClient(options?: {
     setFloatingSize: async () => {},
     showMainWindow: async () => {},
     quitApp: async () => {},
+    getScheduleState: async () => buildScheduleState(),
+    updateDailySchedule: async (schedule: DailySchedule) => {
+      if (schedule.endMinutesLocal <= schedule.startMinutesLocal) {
+        throw new Error("Schedule end time must be later than start time");
+      }
+      if (schedule.daysOfWeek.length === 0) {
+        throw new Error("Select at least one weekday for the daily schedule");
+      }
+      appData = { ...appData, dailySchedule: structuredClone(schedule) };
+      if (schedule.enabled && !schedule.paused && timer.status === "idle") {
+        timer = {
+          ...timer,
+          sessionSource: "schedule",
+          intervalDurationMs: schedule.intervalMinutes * 60_000,
+          remainingMs: schedule.intervalMinutes * 60_000,
+          status: "running",
+          nextReminderEpochMs: Date.now() + schedule.intervalMinutes * 60_000,
+        };
+        emitTimer();
+      } else if (!schedule.enabled && timer.sessionSource === "schedule") {
+        timer = {
+          ...timer,
+          sessionSource: "manual",
+          status: "idle",
+          intervalDurationMs: activeProfile().intervalSeconds * 1000,
+          remainingMs: activeProfile().intervalSeconds * 1000,
+          nextReminderEpochMs: null,
+        };
+        emitTimer();
+      }
+      emitData();
+      emitSchedule();
+      return buildScheduleState();
+    },
+    setDailyScheduleEnabled: async (enabled: boolean) => {
+      return client.updateDailySchedule({
+        ...appData.dailySchedule,
+        enabled,
+        paused: enabled ? false : appData.dailySchedule.paused,
+      });
+    },
+    setDailySchedulePaused: async (paused: boolean) => {
+      appData = {
+        ...appData,
+        dailySchedule: { ...appData.dailySchedule, paused },
+      };
+      if (paused && timer.sessionSource === "schedule") {
+        timer = {
+          ...timer,
+          sessionSource: "manual",
+          status: "idle",
+          intervalDurationMs: activeProfile().intervalSeconds * 1000,
+          remainingMs: activeProfile().intervalSeconds * 1000,
+          nextReminderEpochMs: null,
+        };
+        emitTimer();
+      } else if (!paused && appData.dailySchedule.enabled && timer.status === "idle") {
+        const ms = appData.dailySchedule.intervalMinutes * 60_000;
+        timer = {
+          ...timer,
+          sessionSource: "schedule",
+          status: "running",
+          intervalDurationMs: ms,
+          remainingMs: ms,
+          nextReminderEpochMs: Date.now() + ms,
+        };
+        emitTimer();
+      }
+      emitData();
+      emitSchedule();
+      return buildScheduleState();
+    },
+    skipDailyScheduleToday: async () => {
+      appData = {
+        ...appData,
+        dailySchedule: { ...appData.dailySchedule, skippedDate: todayStr, paused: false },
+      };
+      if (timer.sessionSource === "schedule") {
+        timer = {
+          ...timer,
+          sessionSource: "manual",
+          status: "idle",
+          intervalDurationMs: activeProfile().intervalSeconds * 1000,
+          remainingMs: activeProfile().intervalSeconds * 1000,
+          nextReminderEpochMs: null,
+        };
+        emitTimer();
+      }
+      emitData();
+      emitSchedule();
+      return buildScheduleState();
+    },
     onTimerState: async (handler) => {
       timerListeners.add(handler);
       return () => timerListeners.delete(handler);
@@ -359,6 +520,10 @@ export function createMockIpcClient(options?: {
     onMissedInterval: async (handler) => {
       missedListeners.add(handler);
       return () => missedListeners.delete(handler);
+    },
+    onScheduleState: async (handler) => {
+      scheduleListeners.add(handler);
+      return () => scheduleListeners.delete(handler);
     },
   };
 

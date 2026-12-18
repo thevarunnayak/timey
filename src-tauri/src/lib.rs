@@ -5,6 +5,7 @@ pub mod models;
 pub mod notifications;
 pub mod persistence;
 pub mod platform;
+pub mod schedule;
 pub mod state;
 pub mod timer;
 pub mod tray;
@@ -12,6 +13,7 @@ pub mod windows;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use tauri::{Manager, RunEvent, Runtime, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
@@ -19,7 +21,9 @@ use tauri_plugin_autostart::MacosLauncher;
 use crate::error::AppResult;
 use crate::persistence::PersistenceStore;
 use crate::platform::{sync_autostart, sync_global_shortcuts};
+use crate::schedule::ScheduleClock;
 use crate::state::AppState;
+use crate::timer::WallClockFn;
 use crate::tray::init_tray;
 use crate::windows::{
     apply_floating_config, hide_main_window, set_floating_visible, FLOATING_WINDOW_LABEL,
@@ -29,6 +33,30 @@ use crate::windows::{
 pub fn init_managed_state<R: Runtime>(app: &tauri::App<R>, data_dir: PathBuf) -> AppResult<()> {
     let persistence = PersistenceStore::new(data_dir)?;
     let app_state = AppState::initialize(app.handle(), persistence);
+    app.manage(app_state);
+    app.state::<AppState>()
+        .restore_previous_session_if_enabled();
+    Ok(())
+}
+
+pub fn init_managed_state_with_clock<R: Runtime>(
+    app: &tauri::App<R>,
+    data_dir: PathBuf,
+    schedule_clock: Arc<dyn ScheduleClock>,
+    now_wall_fn: WallClockFn,
+) -> AppResult<()> {
+    let persistence = PersistenceStore::new(data_dir)?;
+    init_managed_state_with_persistence_and_clock(app, persistence, schedule_clock, now_wall_fn)
+}
+
+pub fn init_managed_state_with_persistence_and_clock<R: Runtime>(
+    app: &tauri::App<R>,
+    persistence: PersistenceStore,
+    schedule_clock: Arc<dyn ScheduleClock>,
+    now_wall_fn: WallClockFn,
+) -> AppResult<()> {
+    let app_state =
+        AppState::initialize_with_clock(app.handle(), persistence, schedule_clock, now_wall_fn);
     app.manage(app_state);
     app.state::<AppState>()
         .restore_previous_session_if_enabled();
@@ -65,6 +93,11 @@ pub fn configure_invoke_handler<R: Runtime>(builder: tauri::Builder<R>) -> tauri
         commands::set_floating_size,
         commands::show_main_window,
         commands::quit_app,
+        commands::get_schedule_state,
+        commands::update_daily_schedule,
+        commands::set_daily_schedule_enabled,
+        commands::set_daily_schedule_paused,
+        commands::skip_daily_schedule_today,
     ])
 }
 

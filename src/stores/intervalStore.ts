@@ -3,6 +3,8 @@ import { getIpcClient, isTauriRuntime } from "../services/tauriClient";
 import type {
   AppMetadata,
   AppSettings,
+  DailySchedule,
+  DailyScheduleState,
   MissedIntervalNotice,
   PersistedAppData,
   TimerProfile,
@@ -25,6 +27,7 @@ interface IntervalStoreState {
   error: string | null;
   timer: TimerSnapshot | null;
   appData: PersistedAppData | null;
+  scheduleState: DailyScheduleState | null;
   metadata: AppMetadata | null;
   missedNotice: MissedIntervalNotice | null;
   pendingSwitch: PendingProfileSwitch | null;
@@ -62,6 +65,10 @@ interface IntervalStoreState {
   setFloatingAlwaysOnTop: (alwaysOnTop: boolean) => Promise<void>;
   setFloatingSize: (size: "compact" | "standard") => Promise<void>;
   showMainWindow: () => Promise<void>;
+  updateDailySchedule: (schedule: DailySchedule) => Promise<void>;
+  setDailyScheduleEnabled: (enabled: boolean) => Promise<void>;
+  setDailySchedulePaused: (paused: boolean) => Promise<void>;
+  skipDailyScheduleToday: () => Promise<void>;
 }
 
 function getErrorMessage(err: unknown): string {
@@ -85,7 +92,34 @@ function isSameTimerSnapshot(prev: TimerSnapshot | null, next: TimerSnapshot): b
     prev.volume === next.volume &&
     prev.cycleCount === next.cycleCount &&
     prev.missedIntervalsCount === next.missedIntervalsCount &&
-    prev.nextReminderEpochMs === next.nextReminderEpochMs
+    prev.nextReminderEpochMs === next.nextReminderEpochMs &&
+    prev.sessionSource === next.sessionSource
+  );
+}
+
+function isSameScheduleState(
+  prev: DailyScheduleState | null,
+  next: DailyScheduleState,
+): boolean {
+  if (!prev) return false;
+  return (
+    prev.schedule.enabled === next.schedule.enabled &&
+    prev.schedule.startMinutesLocal === next.schedule.startMinutesLocal &&
+    prev.schedule.endMinutesLocal === next.schedule.endMinutesLocal &&
+    prev.schedule.intervalMinutes === next.schedule.intervalMinutes &&
+    prev.schedule.paused === next.schedule.paused &&
+    prev.schedule.skippedDate === next.schedule.skippedDate &&
+    prev.schedule.daysOfWeek.join(",") === next.schedule.daysOfWeek.join(",") &&
+    prev.runtime.status === next.runtime.status &&
+    prev.runtime.sessionSource === next.runtime.sessionSource &&
+    prev.runtime.manualPrecedence === next.runtime.manualPrecedence &&
+    prev.runtime.localDate === next.runtime.localDate &&
+    prev.runtime.windowStartEpochMs === next.runtime.windowStartEpochMs &&
+    prev.runtime.windowEndEpochMs === next.runtime.windowEndEpochMs &&
+    prev.runtime.nextReminderEpochMs === next.runtime.nextReminderEpochMs &&
+    prev.runtime.nextActivationEpochMs === next.runtime.nextActivationEpochMs &&
+    prev.runtime.paused === next.runtime.paused &&
+    prev.runtime.skippedToday === next.runtime.skippedToday
   );
 }
 
@@ -96,6 +130,7 @@ export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
   error: null,
   timer: null,
   appData: null,
+  scheduleState: null,
   metadata: null,
   missedNotice: null,
   pendingSwitch: null,
@@ -128,15 +163,17 @@ export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
 
     set({ loading: true, error: null });
     try {
-      const [timer, appData, metadata] = await Promise.all([
+      const [timer, appData, metadata, scheduleState] = await Promise.all([
         client.getTimerState(),
         client.getAppData(),
         client.getAppMetadata(),
+        client.getScheduleState(),
       ]);
 
       set({
         timer,
         appData,
+        scheduleState,
         metadata,
         floatingVisible: appData.settings.floatingEnabled,
         initialized: true,
@@ -157,11 +194,17 @@ export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
       const unlistenMissed = await client.onMissedInterval((notice) => {
         set({ missedNotice: notice });
       });
+      const unlistenSchedule = await client.onScheduleState((nextSchedule) => {
+        if (!isSameScheduleState(get().scheduleState, nextSchedule)) {
+          set({ scheduleState: nextSchedule });
+        }
+      });
 
       return () => {
         unlistenTimer();
         unlistenData();
         unlistenMissed();
+        unlistenSchedule();
       };
     } catch (err) {
       set({
@@ -180,9 +223,19 @@ export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
       return;
     }
     try {
-      const snapshot = await client.getTimerState();
+      const [snapshot, nextSchedule] = await Promise.all([
+        client.getTimerState(),
+        client.getScheduleState(),
+      ]);
+      const updates: Partial<IntervalStoreState> = {};
       if (!isSameTimerSnapshot(get().timer, snapshot)) {
-        set({ timer: snapshot });
+        updates.timer = snapshot;
+      }
+      if (!isSameScheduleState(get().scheduleState, nextSchedule)) {
+        updates.scheduleState = nextSchedule;
+      }
+      if (Object.keys(updates).length > 0) {
+        set(updates);
       }
     } catch {
       // Non-fatal background resync; active commands surface errors explicitly.
@@ -324,24 +377,13 @@ export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
 
   requestQuickDuration: async (intervalSeconds, force = false) => {
     try {
-      const res = await getIpcClient().applyQuickDuration(intervalSeconds);
+      const res = await getIpcClient().applyQuickDuration(intervalSeconds, force);
       if (res.requiresConfirmation && !force) {
         set({
           pendingSwitch: {
             kind: "duration",
             intervalSeconds,
           },
-        });
-        return;
-      }
-      if (force && res.requiresConfirmation) {
-        await getIpcClient().timerReset();
-        const forced = await getIpcClient().applyQuickDuration(intervalSeconds);
-        set({
-          appData: forced.appData,
-          timer: forced.timer,
-          pendingSwitch: null,
-          error: null,
         });
         return;
       }
@@ -415,9 +457,13 @@ export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
 
   resetToDefaults: async () => {
     try {
-      const appData = await getIpcClient().resetToDefaults();
-      const timer = await getIpcClient().getTimerState();
-      set({ appData, timer, pendingSwitch: null, error: null });
+      const client = getIpcClient();
+      const appData = await client.resetToDefaults();
+      const [timer, scheduleState] = await Promise.all([
+        client.getTimerState(),
+        client.getScheduleState(),
+      ]);
+      set({ appData, timer, scheduleState, pendingSwitch: null, error: null });
     } catch (err) {
       set({ error: getErrorMessage(err) });
     }
@@ -444,6 +490,50 @@ export const useIntervalStore = create<IntervalStoreState>((set, get) => ({
   showMainWindow: async () => {
     try {
       await getIpcClient().showMainWindow();
+    } catch (err) {
+      set({ error: getErrorMessage(err) });
+    }
+  },
+
+  updateDailySchedule: async (schedule) => {
+    try {
+      const client = getIpcClient();
+      const scheduleState = await client.updateDailySchedule(schedule);
+      const timer = await client.getTimerState();
+      set({ scheduleState, timer, error: null });
+    } catch (err) {
+      set({ error: getErrorMessage(err) });
+    }
+  },
+
+  setDailyScheduleEnabled: async (enabled) => {
+    try {
+      const client = getIpcClient();
+      const scheduleState = await client.setDailyScheduleEnabled(enabled);
+      const timer = await client.getTimerState();
+      set({ scheduleState, timer, error: null });
+    } catch (err) {
+      set({ error: getErrorMessage(err) });
+    }
+  },
+
+  setDailySchedulePaused: async (paused) => {
+    try {
+      const client = getIpcClient();
+      const scheduleState = await client.setDailySchedulePaused(paused);
+      const timer = await client.getTimerState();
+      set({ scheduleState, timer, error: null });
+    } catch (err) {
+      set({ error: getErrorMessage(err) });
+    }
+  },
+
+  skipDailyScheduleToday: async () => {
+    try {
+      const client = getIpcClient();
+      const scheduleState = await client.skipDailyScheduleToday();
+      const timer = await client.getTimerState();
+      set({ scheduleState, timer, error: null });
     } catch (err) {
       set({ error: getErrorMessage(err) });
     }

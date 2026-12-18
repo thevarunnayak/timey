@@ -62,7 +62,16 @@ function injectMockScript(onboardingCompleted = true) {
             showHide: "CommandOrControl+Shift+I"
           }
         },
-        profiles
+        profiles,
+        dailySchedule: {
+          enabled: false,
+          startMinutesLocal: 600,
+          endMinutesLocal: 900,
+          intervalMinutes: 15,
+          daysOfWeek: ["mon", "tue", "wed", "thu", "fri"],
+          skippedDate: null,
+          paused: false
+        }
       };
       let timer = {
         status: "idle",
@@ -80,7 +89,8 @@ function injectMockScript(onboardingCompleted = true) {
         volume: 70,
         cycleCount: 0,
         nextReminderEpochMs: null,
-        missedIntervalsCount: 0
+        missedIntervalsCount: 0,
+        sessionSource: "manual"
       };
       const tListeners = new Set();
       const dListeners = new Set();
@@ -120,10 +130,13 @@ function injectMockScript(onboardingCompleted = true) {
           emitTimer(); emitData();
           return { switched: true, requiresConfirmation: false, appData: structuredClone(appData), timer: { ...timer } };
         },
-        applyQuickDuration: async (secs) => {
+        applyQuickDuration: async (secs, force) => {
+          if (timer.status === "running" && !force) {
+            return { switched: false, requiresConfirmation: true, appData: structuredClone(appData), timer: { ...timer } };
+          }
           const p = appData.profiles.find((x) => x.id === appData.activeProfileId);
           p.intervalSeconds = secs;
-          timer = { ...timer, intervalDurationMs: secs * 1000, remainingMs: secs * 1000 };
+          timer = { ...timer, sessionSource: "manual", status: force ? "running" : "idle", intervalDurationMs: secs * 1000, remainingMs: secs * 1000 };
           emitTimer(); emitData();
           return { switched: true, requiresConfirmation: false, appData: structuredClone(appData), timer: { ...timer } };
         },
@@ -138,9 +151,29 @@ function injectMockScript(onboardingCompleted = true) {
         setFloatingSize: async () => {},
         showMainWindow: async () => {},
         quitApp: async () => {},
+        getScheduleState: async () => ({
+          schedule: structuredClone(appData.dailySchedule),
+          runtime: {
+            status: "disabled",
+            sessionSource: "manual",
+            manualPrecedence: false,
+            localDate: "2026-12-16",
+            windowStartEpochMs: null,
+            windowEndEpochMs: null,
+            nextReminderEpochMs: null,
+            nextActivationEpochMs: null,
+            paused: false,
+            skippedToday: false
+          }
+        }),
+        updateDailySchedule: async (schedule) => ({ schedule, runtime: { status: "disabled", sessionSource: "manual", manualPrecedence: false, localDate: "2026-12-16", windowStartEpochMs: null, windowEndEpochMs: null, nextReminderEpochMs: null, nextActivationEpochMs: null, paused: false, skippedToday: false } }),
+        setDailyScheduleEnabled: async () => ({ schedule: appData.dailySchedule, runtime: { status: "disabled", sessionSource: "manual", manualPrecedence: false, localDate: "2026-12-16", windowStartEpochMs: null, windowEndEpochMs: null, nextReminderEpochMs: null, nextActivationEpochMs: null, paused: false, skippedToday: false } }),
+        setDailySchedulePaused: async () => ({ schedule: appData.dailySchedule, runtime: { status: "disabled", sessionSource: "manual", manualPrecedence: false, localDate: "2026-12-16", windowStartEpochMs: null, windowEndEpochMs: null, nextReminderEpochMs: null, nextActivationEpochMs: null, paused: false, skippedToday: false } }),
+        skipDailyScheduleToday: async () => ({ schedule: appData.dailySchedule, runtime: { status: "disabled", sessionSource: "manual", manualPrecedence: false, localDate: "2026-12-16", windowStartEpochMs: null, windowEndEpochMs: null, nextReminderEpochMs: null, nextActivationEpochMs: null, paused: false, skippedToday: false } }),
         onTimerState: async (fn) => { tListeners.add(fn); return () => tListeners.delete(fn); },
         onAppDataUpdated: async (fn) => { dListeners.add(fn); return () => dListeners.delete(fn); },
-        onMissedInterval: async () => () => {}
+        onMissedInterval: async () => () => {},
+        onScheduleState: async () => () => {}
       };
     })();
   `;

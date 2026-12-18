@@ -5,6 +5,8 @@ import type {
   AppMetadata,
   AppSettings,
   CustomSound,
+  DailySchedule,
+  DailyScheduleState,
   MissedIntervalNotice,
   PersistedAppData,
   SwitchProfileResult,
@@ -36,7 +38,10 @@ export interface IntervalIpcClient {
   upsertProfile(profile: TimerProfile): Promise<PersistedAppData>;
   deleteProfile(profileId: string): Promise<PersistedAppData>;
   switchProfile(profileId: string, force: boolean): Promise<SwitchProfileResult>;
-  applyQuickDuration(intervalSeconds: number): Promise<SwitchProfileResult>;
+  applyQuickDuration(
+    intervalSeconds: number,
+    force?: boolean,
+  ): Promise<SwitchProfileResult>;
   previewSound(soundId: string, volume: number): Promise<void>;
   stopSoundPreview(): Promise<void>;
   toggleSoundMuted(): Promise<PersistedAppData>;
@@ -48,9 +53,15 @@ export interface IntervalIpcClient {
   setFloatingSize(size: "compact" | "standard"): Promise<void>;
   showMainWindow(): Promise<void>;
   quitApp(): Promise<void>;
+  getScheduleState(): Promise<DailyScheduleState>;
+  updateDailySchedule(schedule: DailySchedule): Promise<DailyScheduleState>;
+  setDailyScheduleEnabled(enabled: boolean): Promise<DailyScheduleState>;
+  setDailySchedulePaused(paused: boolean): Promise<DailyScheduleState>;
+  skipDailyScheduleToday(): Promise<DailyScheduleState>;
   onTimerState(handler: (snapshot: TimerSnapshot) => void): Promise<UnlistenFn>;
   onAppDataUpdated(handler: (data: PersistedAppData) => void): Promise<UnlistenFn>;
   onMissedInterval(handler: (notice: MissedIntervalNotice) => void): Promise<UnlistenFn>;
+  onScheduleState(handler: (state: DailyScheduleState) => void): Promise<UnlistenFn>;
 }
 
 const tauriIpcClient: IntervalIpcClient = {
@@ -71,8 +82,8 @@ const tauriIpcClient: IntervalIpcClient = {
   deleteProfile: (profileId) => invoke<PersistedAppData>("delete_profile", { profileId }),
   switchProfile: (profileId, force) =>
     invoke<SwitchProfileResult>("switch_profile", { profileId, force }),
-  applyQuickDuration: (intervalSeconds) =>
-    invoke<SwitchProfileResult>("apply_quick_duration", { intervalSeconds }),
+  applyQuickDuration: (intervalSeconds, force = false) =>
+    invoke<SwitchProfileResult>("apply_quick_duration", { intervalSeconds, force }),
   previewSound: (soundId, volume) => invoke<void>("preview_sound", { soundId, volume }),
   stopSoundPreview: () => invoke<void>("stop_sound_preview"),
   toggleSoundMuted: () => invoke<PersistedAppData>("toggle_sound_muted"),
@@ -103,6 +114,14 @@ const tauriIpcClient: IntervalIpcClient = {
   setFloatingSize: (size) => invoke<void>("set_floating_size", { size }),
   showMainWindow: () => invoke<void>("show_main_window"),
   quitApp: () => invoke<void>("quit_app"),
+  getScheduleState: () => invoke<DailyScheduleState>("get_schedule_state"),
+  updateDailySchedule: (schedule) =>
+    invoke<DailyScheduleState>("update_daily_schedule", { schedule }),
+  setDailyScheduleEnabled: (enabled) =>
+    invoke<DailyScheduleState>("set_daily_schedule_enabled", { enabled }),
+  setDailySchedulePaused: (paused) =>
+    invoke<DailyScheduleState>("set_daily_schedule_paused", { paused }),
+  skipDailyScheduleToday: () => invoke<DailyScheduleState>("skip_daily_schedule_today"),
   onTimerState: (handler) =>
     listen<TimerSnapshot>("timer:state", (event) => handler(event.payload)),
   onAppDataUpdated: (handler) =>
@@ -111,6 +130,8 @@ const tauriIpcClient: IntervalIpcClient = {
     listen<MissedIntervalNotice>("app:missed-interval", (event) =>
       handler(event.payload),
     ),
+  onScheduleState: (handler) =>
+    listen<DailyScheduleState>("schedule:state", (event) => handler(event.payload)),
 };
 
 declare global {

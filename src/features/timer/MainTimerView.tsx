@@ -25,6 +25,7 @@ import { CountdownRing } from "./CountdownRing";
 export function MainTimerView() {
   const timer = useIntervalStore((s) => s.timer);
   const appData = useIntervalStore((s) => s.appData);
+  const scheduleState = useIntervalStore((s) => s.scheduleState);
   const missedNotice = useIntervalStore((s) => s.missedNotice);
   const floatingVisible = useIntervalStore((s) => s.floatingVisible);
   const startTimer = useIntervalStore((s) => s.startTimer);
@@ -59,6 +60,7 @@ export function MainTimerView() {
   const isPresetMatch = DURATION_PRESET_MINUTES.some(
     (mins) => mins * 60 === activeSeconds,
   );
+  const isScheduleSession = timer.sessionSource === "schedule";
   const primaryDisplayMs =
     isAlarm && !timer.repeatEnabled ? timer.alarmRemainingMs : timer.remainingMs;
 
@@ -84,6 +86,11 @@ export function MainTimerView() {
             ))}
           </select>
           <StatusBadge status={timer.status} />
+          {isScheduleSession && (
+            <span className="rounded-[var(--radius-pill)] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+              Daily Schedule
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1">
@@ -113,6 +120,16 @@ export function MainTimerView() {
           </Button>
         </div>
       </div>
+
+      {/* Manual session vs schedule notice */}
+      {scheduleState?.runtime.manualPrecedence && (
+        <div
+          role="status"
+          className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs text-[var(--text-secondary)]"
+        >
+          Manual timer active · Daily schedule resumes after this session ends
+        </div>
+      )}
 
       {/* Missed interval recovery banner */}
       {(missedNotice || timer.missedIntervalsCount > 0) && (
@@ -161,12 +178,14 @@ export function MainTimerView() {
           status={timer.status}
           compact={compact}
         >
-          <span className="text-[11px] font-medium tracking-wider text-[var(--text-muted)] uppercase">
+          <span className="tabular-nums mt-1 text-xs font-medium tracking-wider text-[var(--text-muted)] uppercase">
             {isAlarm
               ? timer.repeatEnabled
                 ? `Alarm (${formatDurationMs(timer.alarmRemainingMs)})`
                 : "Alarm Active"
-              : timer.activeProfileName}
+              : isScheduleSession
+                ? "Daily Schedule"
+                : timer.activeProfileName}
           </span>
           <div
             className={`tabular-nums mt-1 font-semibold tracking-[-0.03em] text-[var(--text-primary)] ${

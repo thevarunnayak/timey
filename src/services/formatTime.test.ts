@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   formatCompactDurationSecs,
   formatDurationMs,
+  formatMinutesOfDayClock,
   hmsToTotalSeconds,
+  minutesToTimeInputValue,
   splitSecondsToHms,
+  timeInputValueToMinutes,
 } from "./formatTime";
 import { profileFormSchema } from "./validation";
 
@@ -26,6 +29,20 @@ describe("formatTime utilities", () => {
   it("splits and combines HMS accurately", () => {
     expect(splitSecondsToHms(3665)).toEqual({ hours: 1, minutes: 1, seconds: 5 });
     expect(hmsToTotalSeconds(1, 1, 5)).toBe(3665);
+  });
+
+  it("converts between minutes-of-day and time input strings", () => {
+    expect(minutesToTimeInputValue(0)).toBe("00:00");
+    expect(minutesToTimeInputValue(600)).toBe("10:00");
+    expect(minutesToTimeInputValue(915)).toBe("15:15");
+    expect(minutesToTimeInputValue(2000)).toBe("23:59");
+
+    expect(timeInputValueToMinutes("10:00")).toBe(600);
+    expect(timeInputValueToMinutes("15:30")).toBe(930);
+    expect(timeInputValueToMinutes("24:00")).toBeNull();
+    expect(timeInputValueToMinutes("bad")).toBeNull();
+
+    expect(formatMinutesOfDayClock(600)).toBeTruthy();
   });
 });
 

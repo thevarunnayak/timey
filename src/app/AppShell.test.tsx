@@ -17,6 +17,7 @@ describe("Interval AppShell integration", () => {
       error: null,
       timer: null,
       appData: null,
+      scheduleState: null,
       metadata: null,
       missedNotice: null,
       pendingSwitch: null,
@@ -326,5 +327,149 @@ describe("Interval AppShell integration", () => {
     });
 
     expect(onRender).toHaveBeenCalledTimes(initialRenders);
+  });
+
+  it("configures, validates, pauses/resumes, and skips daily schedule in Settings", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockIpcClient({ onboardingCompleted: true });
+    window.__INTERVAL_IPC_MOCK__ = client;
+
+    render(<AppShell />);
+    await screen.findByText("30:00");
+
+    await user.click(screen.getByRole("button", { name: /Settings/i }));
+    await user.click(screen.getByRole("tab", { name: "Schedule" }));
+
+    expect(await screen.findByText("Daily Schedule")).toBeInTheDocument();
+    expect(screen.getByText("Disabled")).toBeInTheDocument();
+
+    // Enable schedule -> becomes Active and displays next reminder & end time
+    const enableSwitch = screen.getByRole("switch", {
+      name: /Enable daily schedule/i,
+    });
+    await user.click(enableSwitch);
+    expect(await screen.findByText("Active")).toBeInTheDocument();
+    expect(screen.getByText("Next reminder")).toBeInTheDocument();
+    expect(screen.getByText("Schedule ends")).toBeInTheDocument();
+
+    // Invalid time range (end <= start) rejected before IPC
+    const startInput = screen.getByLabelText("Start Time");
+    const endInput = screen.getByLabelText("End Time");
+    await user.clear(startInput);
+    await user.type(startInput, "16:00");
+    await user.clear(endInput);
+    await user.type(endInput, "14:00");
+    await user.click(screen.getByRole("button", { name: "Save Schedule" }));
+    expect(
+      await screen.findByText("End time must be later than start time"),
+    ).toBeInTheDocument();
+
+    // Fix times, test invalid interval (0 minutes)
+    await user.clear(startInput);
+    await user.type(startInput, "10:00");
+    await user.clear(endInput);
+    await user.type(endInput, "15:00");
+    const intervalInput = screen.getByLabelText("Reminder Interval (minutes)");
+    await user.clear(intervalInput);
+    await user.type(intervalInput, "0");
+    await user.click(screen.getByRole("button", { name: "Save Schedule" }));
+    expect(
+      await screen.findByText("Reminder interval must be at least 1 minute"),
+    ).toBeInTheDocument();
+
+    // Fix interval and toggle Saturday on, then save cleanly
+    await user.clear(intervalInput);
+    await user.type(intervalInput, "20");
+    const satBtn = screen.getByRole("button", { name: "Saturday" });
+    expect(satBtn).toHaveAttribute("aria-pressed", "false");
+    await user.click(satBtn);
+    expect(satBtn).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "Save Schedule" }));
+    await waitFor(() => {
+      expect(useIntervalStore.getState().scheduleState?.schedule.intervalMinutes).toBe(
+        20,
+      );
+    });
+
+    // Pause and resume schedule
+    await user.click(screen.getByRole("button", { name: /Pause Schedule/i }));
+    expect(await screen.findByText("Paused")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Resume Schedule/i }));
+    expect(await screen.findByText("Active")).toBeInTheDocument();
+
+    // Skip today
+    await user.click(screen.getByRole("button", { name: /Skip Today/i }));
+    expect(await screen.findByText("Skipped Today")).toBeInTheDocument();
+  });
+
+  it("displays schedule session badge on Timer view and surfaces schedule IPC errors", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockIpcClient({ onboardingCompleted: true });
+    const updateSpy = vi
+      .spyOn(client, "updateDailySchedule")
+      .mockRejectedValueOnce(new Error("Schedule validation failed on backend"));
+    window.__INTERVAL_IPC_MOCK__ = client;
+
+    try {
+      render(<AppShell />);
+      await screen.findByText("30:00");
+
+      // Simulate active schedule-owned timer snapshot pushing to UI
+      const baseSnap = useIntervalStore.getState().timer!;
+      act(() => {
+        useIntervalStore.setState({
+          timer: {
+            ...baseSnap,
+            status: "running",
+            sessionSource: "schedule",
+            intervalDurationMs: 15 * 60_000,
+            remainingMs: 15 * 60_000,
+            nextReminderEpochMs: Date.now() + 15 * 60_000,
+          },
+        });
+      });
+
+      expect(await screen.findByText("15:00")).toBeInTheDocument();
+      expect(screen.getAllByText("Daily Schedule").length).toBeGreaterThanOrEqual(1);
+
+      // Trigger backend error while saving schedule change
+      await user.click(screen.getByRole("button", { name: /Settings/i }));
+      await user.click(screen.getByRole("tab", { name: "Schedule" }));
+      await user.click(screen.getByRole("switch", { name: /Enable daily schedule/i }));
+      expect(
+        await screen.findByText("Schedule validation failed on backend"),
+      ).toBeInTheDocument();
+    } finally {
+      updateSpy.mockRestore();
+    }
+  });
+
+  it("confirms quick-duration replacement over an active schedule without disabling schedule", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockIpcClient({ onboardingCompleted: true });
+    window.__INTERVAL_IPC_MOCK__ = client;
+
+    render(<AppShell />);
+    await screen.findByText("30:00");
+
+    // Activate daily schedule first
+    await user.click(screen.getByRole("button", { name: /Settings/i }));
+    await user.click(screen.getByRole("tab", { name: "Schedule" }));
+    await user.click(screen.getByRole("switch", { name: /Enable daily schedule/i }));
+
+    // Return to Timer view and verify schedule session is running (15:00)
+    await user.click(screen.getByRole("button", { name: /Timer/i }));
+    expect(await screen.findByText("15:00")).toBeInTheDocument();
+
+    // Select 45m quick preset -> shows confirmation modal
+    await user.click(screen.getByRole("button", { name: "45m" }));
+    expect(await screen.findByText("Replace active timer?")).toBeInTheDocument();
+
+    // Confirm -> replaces active schedule with running 45m manual timer, schedule stays enabled
+    await user.click(screen.getByRole("button", { name: /Switch & Reset/i }));
+    expect(await screen.findByText("45:00")).toBeInTheDocument();
+    expect(useIntervalStore.getState().timer?.sessionSource).toBe("manual");
+    expect(useIntervalStore.getState().timer?.status).toBe("running");
+    expect(useIntervalStore.getState().appData?.dailySchedule.enabled).toBe(true);
   });
 });

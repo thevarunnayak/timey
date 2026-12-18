@@ -67,3 +67,41 @@ export const quickDurationSchema = z
       path: ["minutes"],
     },
   );
+
+export const MIN_SCHEDULE_INTERVAL_MINUTES = 1;
+export const MAX_SCHEDULE_INTERVAL_MINUTES = 720;
+
+export const dailyScheduleSchema = z
+  .object({
+    enabled: z.boolean(),
+    startMinutesLocal: z
+      .number()
+      .int()
+      .min(0)
+      .max(24 * 60 - 1),
+    endMinutesLocal: z
+      .number()
+      .int()
+      .min(1)
+      .max(24 * 60 - 1),
+    intervalMinutes: z
+      .number()
+      .int()
+      .min(
+        MIN_SCHEDULE_INTERVAL_MINUTES,
+        `Reminder interval must be at least ${MIN_SCHEDULE_INTERVAL_MINUTES} minute`,
+      )
+      .max(
+        MAX_SCHEDULE_INTERVAL_MINUTES,
+        `Reminder interval cannot exceed ${MAX_SCHEDULE_INTERVAL_MINUTES} minutes`,
+      ),
+    daysOfWeek: z
+      .array(z.enum(["mon", "tue", "wed", "thu", "fri", "sat", "sun"]))
+      .min(1, "Select at least one day of the week"),
+    skippedDate: z.string().nullable(),
+    paused: z.boolean(),
+  })
+  .refine((data) => data.endMinutesLocal > data.startMinutesLocal, {
+    message: "End time must be later than start time",
+    path: ["endMinutesLocal"],
+  });

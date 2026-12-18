@@ -76,7 +76,9 @@ export function FloatingTimerView() {
           >
             {isAlarm
               ? `Alarm · ${formatDurationMs(timer.alarmRemainingMs)}`
-              : timer.activeProfileName}
+              : timer.sessionSource === "schedule"
+                ? `Schedule · ${timer.activeProfileName}`
+                : timer.activeProfileName}
           </button>
         </div>
 

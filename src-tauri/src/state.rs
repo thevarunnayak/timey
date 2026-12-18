@@ -1,7 +1,5 @@
 use std::path::PathBuf;
-#[cfg(debug_assertions)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(debug_assertions)]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -11,13 +9,15 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use crate::alarm::AudioEngine;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    default_profiles, sanitize_settings, validate_profile, AppSettings, CustomSound,
-    PersistedAppData, SwitchProfileResult, TimerProfile, WindowPosition,
+    default_profiles, now_epoch_ms, sanitize_settings, validate_and_normalize_schedule,
+    validate_profile, AppSettings, CustomSound, DailySchedule, DailyScheduleState,
+    PersistedAppData, PersistedTimerSession, SwitchProfileResult, TimerProfile, WindowPosition,
 };
 use crate::notifications::send_native_notification;
 use crate::persistence::PersistenceStore;
 use crate::platform::{sync_autostart, sync_global_shortcuts};
-use crate::timer::{EffectHandler, EngineEffect, TimerEngine};
+use crate::schedule::{ScheduleClock, SystemScheduleClock};
+use crate::timer::{EffectHandler, EngineEffect, TimerEngine, WallClockFn};
 use crate::tray::{update_tray, TrayController};
 use crate::windows::{
     apply_floating_config, set_floating_visible, FLOATING_WINDOW_LABEL, MAIN_WINDOW_LABEL,
@@ -105,6 +105,8 @@ pub struct AppState {
     pub persistence: PersistenceStore,
     pub data: Mutex<PersistedAppData>,
     persist_io_lock: Mutex<()>,
+    session_io_lock: Mutex<()>,
+    session_reset_epoch: AtomicU64,
     pub timer: Arc<TimerEngine>,
     pub audio: Arc<AudioEngine>,
     pub tray: Mutex<Option<TrayController>>,
@@ -223,9 +225,31 @@ impl<R: Runtime> EffectHandler for TauriEffectHandler<R> {
                     }
                     let _ = self.app.emit("app:missed-interval", &notice);
                 }
-                EngineEffect::PersistSession(session) => {
-                    if let Err(err) = state.persistence.save_session(&session) {
+                EngineEffect::PersistSession {
+                    session,
+                    reset_epoch,
+                } => {
+                    if let Err(err) = state.persist_session_if_current(&session, reset_epoch) {
                         log::warn!("Failed persisting timer session: {}", err);
+                    }
+                }
+                EngineEffect::ScheduleStateChanged(schedule_state) => {
+                    for label in [MAIN_WINDOW_LABEL, FLOATING_WINDOW_LABEL] {
+                        if is_window_visible(&self.app, label) {
+                            let _ = self.app.emit_to(label, "schedule:state", &schedule_state);
+                        }
+                    }
+                }
+                EngineEffect::DailyScheduleSynced {
+                    schedule: synced_schedule,
+                    reset_epoch,
+                } => {
+                    if let Err(err) = state.sync_daily_schedule_if_current(
+                        &self.app,
+                        synced_schedule,
+                        reset_epoch,
+                    ) {
+                        log::warn!("Failed persisting synced daily schedule: {}", err);
                     }
                 }
             }
@@ -235,6 +259,20 @@ impl<R: Runtime> EffectHandler for TauriEffectHandler<R> {
 
 impl AppState {
     pub fn initialize<R: Runtime>(app: &AppHandle<R>, persistence: PersistenceStore) -> Self {
+        Self::initialize_with_clock(
+            app,
+            persistence,
+            Arc::new(SystemScheduleClock),
+            Arc::new(now_epoch_ms),
+        )
+    }
+
+    pub fn initialize_with_clock<R: Runtime>(
+        app: &AppHandle<R>,
+        persistence: PersistenceStore,
+        schedule_clock: Arc<dyn ScheduleClock>,
+        now_wall_fn: WallClockFn,
+    ) -> Self {
         let data = persistence.load_app_data();
         let active_profile = data
             .profiles
@@ -245,6 +283,7 @@ impl AppState {
 
         let sound_enabled = data.settings.sound_enabled;
         let floating_enabled = data.settings.floating_enabled;
+        let initial_reset_epoch = data.session_reset_epoch;
         let (init_x, init_y) = data
             .settings
             .floating_position
@@ -253,17 +292,23 @@ impl AppState {
 
         let audio = Arc::new(AudioEngine::new());
         let handler: Arc<dyn EffectHandler> = Arc::new(TauriEffectHandler { app: app.clone() });
-        let timer = TimerEngine::new(
+        let timer = TimerEngine::new_with_clock(
             active_profile,
+            data.daily_schedule.clone(),
             sound_enabled,
             data.settings.sleep_wake_policy,
             handler,
+            schedule_clock,
+            now_wall_fn,
+            initial_reset_epoch,
         );
 
         Self {
             persistence,
             data: Mutex::new(data),
             persist_io_lock: Mutex::new(()),
+            session_io_lock: Mutex::new(()),
+            session_reset_epoch: AtomicU64::new(initial_reset_epoch),
             timer,
             audio,
             tray: Mutex::new(None),
@@ -325,30 +370,100 @@ impl AppState {
         Ok(snapshot)
     }
 
-    pub fn restore_previous_session_if_enabled(&self) {
-        let should_restore = self.with_data_read(|guard| guard.settings.restore_session);
-        if !should_restore {
-            return;
+    /// Persists `session` only if its `reset_epoch` still matches the latest reset transaction.
+    /// Returns `Ok(true)` if written, or `Ok(false)` if rejected as stale after a reset.
+    pub fn persist_session_if_current(
+        &self,
+        session: &PersistedTimerSession,
+        reset_epoch: u64,
+    ) -> AppResult<bool> {
+        let _session_guard = self
+            .session_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current_epoch = self.session_reset_epoch.load(Ordering::Acquire);
+        if session.reset_epoch != reset_epoch || reset_epoch != current_epoch {
+            return Ok(false);
         }
-        if let Some(session) = self.persistence.load_session() {
-            let profile = self.with_data_mut(|guard| {
-                if let Some(found) = guard
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == session.active_profile_id)
-                    .cloned()
-                {
-                    guard.active_profile_id = found.id.clone();
-                    Some(found)
-                } else {
-                    None
-                }
+        self.persistence.save_session(session)?;
+        Ok(true)
+    }
+
+    /// Persists an engine-synced schedule flag (such as runtime pause) only if its `reset_epoch` is current.
+    /// Returns `Ok(true)` if written, or `Ok(false)` if rejected as stale after a reset.
+    pub fn sync_daily_schedule_if_current<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        synced_schedule: DailySchedule,
+        reset_epoch: u64,
+    ) -> AppResult<bool> {
+        let updated = {
+            let _io_guard = self
+                .persist_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if reset_epoch != self.session_reset_epoch.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let mut snapshot = self.with_data_mut(|guard| {
+                self.flush_floating_position_locked(guard);
+                guard.clone()
             });
-            if let Some(p) = profile {
-                self.timer.apply_profile(p, false);
+            snapshot.daily_schedule = synced_schedule.clone();
+            self.persistence.save_app_data(&snapshot)?;
+            self.with_data_mut(|guard| {
+                guard.daily_schedule = synced_schedule;
+                guard.clone()
+            })
+        };
+        let _ = app.emit("app:data-updated", &updated);
+        Ok(true)
+    }
+
+    pub fn restore_previous_session_if_enabled(&self) {
+        let expected_epoch = self.session_reset_epoch.load(Ordering::Acquire);
+        let should_restore = self.with_data_read(|guard| guard.settings.restore_session);
+        if let Some(session) = self.persistence.load_session() {
+            if session.reset_epoch != expected_epoch {
+                log::warn!(
+                    "Ignoring stale session.json (session reset_epoch={}, expected={})",
+                    session.reset_epoch,
+                    expected_epoch
+                );
+                if let Err(err) = self.persistence.clear_session() {
+                    log::error!("Failed deleting stale session.json on startup: {}", err);
+                }
+                self.timer.reconcile_schedule();
+                return;
+            }
+            if session.session_source == crate::models::SessionSource::Schedule {
                 self.timer.restore_session(&session);
+            } else if should_restore {
+                let profile = self.with_data_mut(|guard| {
+                    if let Some(found) = guard
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == session.active_profile_id)
+                        .cloned()
+                    {
+                        guard.active_profile_id = found.id.clone();
+                        Some(found)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(p) = profile {
+                    self.timer.apply_profile(p, false);
+                    self.timer.restore_session(&session);
+                } else {
+                    self.timer.restore_consumed_schedule_from_session(&session);
+                }
+            } else {
+                self.timer.restore_consumed_schedule_from_session(&session);
             }
         }
+        // Always evaluate the persisted daily schedule at startup regardless of manual session restore.
+        self.timer.reconcile_schedule();
     }
 
     pub fn get_app_data(&self) -> PersistedAppData {
@@ -548,9 +663,10 @@ impl AppState {
         &self,
         app: &AppHandle<R>,
         interval_seconds: u32,
+        force: bool,
     ) -> AppResult<SwitchProfileResult> {
         let current_data = self.get_app_data();
-        if self.timer.is_active() {
+        if self.timer.is_active() && !force {
             return Ok(SwitchProfileResult {
                 switched: false,
                 requires_confirmation: true,
@@ -572,7 +688,7 @@ impl AppState {
         })?;
 
         let updated = self.persist_latest_app_data()?;
-        let timer = self.timer.apply_profile(updated_profile, true);
+        let timer = self.timer.apply_quick_duration(updated_profile, force);
         let _ = app.emit("app:data-updated", &updated);
         Ok(SwitchProfileResult {
             switched: true,
@@ -664,34 +780,72 @@ impl AppState {
     }
 
     pub fn reset_to_defaults<R: Runtime>(&self, app: &AppHandle<R>) -> AppResult<PersistedAppData> {
-        let defaults = PersistedAppData {
+        let mut defaults = PersistedAppData {
             profiles: default_profiles(),
             ..PersistedAppData::default()
         };
-        self.with_data_mut(|guard| {
-            *guard = defaults;
-            // Preserve onboarding completed so user stays inside the app after reset
-            guard.settings.onboarding_completed = true;
-        });
-        self.floating_pos_dirty.store(false, Ordering::Release);
-        let updated = self.persist_latest_app_data()?;
-        self.sound_enabled
-            .store(updated.settings.sound_enabled, Ordering::Relaxed);
-        self.floating_enabled
-            .store(updated.settings.floating_enabled, Ordering::Relaxed);
+        // Preserve onboarding completed so user stays inside the app after reset.
+        defaults.settings.onboarding_completed = true;
 
+        let (updated, effects, clear_session_res) = {
+            let _persist_guard = self
+                .persist_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _session_guard = self
+                .session_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            let next_epoch = self
+                .session_reset_epoch
+                .load(Ordering::Acquire)
+                .checked_add(1)
+                .ok_or_else(|| {
+                    AppError::Persistence(
+                        "Cannot reset defaults: reset epoch counter exhausted".into(),
+                    )
+                })?;
+            defaults.session_reset_epoch = next_epoch;
+
+            // Persist app_data defaults (including incremented epoch) before mutating shared in-memory state
+            // so a save failure leaves RAM, TimerCore, and session.json completely untouched.
+            self.persistence.save_app_data(&defaults)?;
+
+            self.floating_pos_dirty.store(false, Ordering::Release);
+            let updated = self.with_data_mut(|guard| {
+                *guard = defaults.clone();
+                guard.clone()
+            });
+            self.sound_enabled
+                .store(updated.settings.sound_enabled, Ordering::Relaxed);
+            self.floating_enabled
+                .store(updated.settings.floating_enabled, Ordering::Relaxed);
+
+            let active_profile = updated.profiles[0].clone();
+            let effects = self.timer.reset_to_defaults(
+                next_epoch,
+                active_profile,
+                updated.settings.sound_enabled,
+                false,
+                updated.settings.sleep_wake_policy,
+            );
+            self.session_reset_epoch
+                .store(next_epoch, Ordering::Release);
+            let clear_session_res = self.persistence.clear_session();
+            (updated, effects, clear_session_res)
+        };
+
+        // Always synchronize audio, tray, windows, shortcuts, and UI even if session deletion failed,
+        // after releasing all persistence/timer locks; then propagate any deletion error.
         self.audio.stop();
-        let active_profile = updated.profiles[0].clone();
-        self.timer.apply_profile(active_profile, true);
-        self.timer.set_sound_config(true, false);
-        self.timer
-            .set_sleep_wake_policy(updated.settings.sleep_wake_policy);
-        let _ = self.persistence.clear_session();
+        self.timer.emit_effects(effects);
         sync_autostart(app, false);
         sync_global_shortcuts(app, &updated.settings.shortcuts);
         set_floating_visible(app, false);
 
         let _ = app.emit("app:data-updated", &updated);
+        clear_session_res?;
         Ok(updated)
     }
 
@@ -734,6 +888,82 @@ impl AppState {
         self.with_data_read(|guard| guard.settings.close_to_tray)
     }
 
+    pub fn get_schedule_state(&self) -> DailyScheduleState {
+        self.timer.schedule_state()
+    }
+
+    pub fn update_daily_schedule<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        schedule: DailySchedule,
+    ) -> AppResult<DailyScheduleState> {
+        let mut normalized = validate_and_normalize_schedule(schedule)?;
+        let was_enabled = self.with_data_read(|guard| guard.daily_schedule.enabled);
+        if !was_enabled && normalized.enabled {
+            normalized.paused = false;
+        }
+        self.with_data_mut(|guard| {
+            guard.daily_schedule = normalized.clone();
+        });
+        let updated = self.persist_latest_app_data()?;
+        let runtime_state = self.timer.update_daily_schedule(normalized);
+        let _ = app.emit("app:data-updated", &updated);
+        Ok(runtime_state)
+    }
+
+    pub fn set_daily_schedule_enabled<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        enabled: bool,
+    ) -> AppResult<DailyScheduleState> {
+        let mut schedule = self.with_data_read(|guard| guard.daily_schedule.clone());
+        schedule.enabled = enabled;
+        if enabled {
+            schedule.paused = false;
+        }
+        self.update_daily_schedule(app, schedule)
+    }
+
+    pub fn set_daily_schedule_paused<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        paused: bool,
+    ) -> AppResult<DailyScheduleState> {
+        let mut schedule = self.with_data_read(|guard| guard.daily_schedule.clone());
+        if !schedule.enabled {
+            return Err(AppError::InvalidTransition(
+                "Cannot pause or resume a disabled daily schedule".into(),
+            ));
+        }
+        schedule.paused = paused;
+        self.with_data_mut(|guard| {
+            guard.daily_schedule = schedule;
+        });
+        let updated = self.persist_latest_app_data()?;
+        let runtime_state = self.timer.set_daily_schedule_paused(paused);
+        let _ = app.emit("app:data-updated", &updated);
+        Ok(runtime_state)
+    }
+
+    pub fn skip_daily_schedule_today<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+    ) -> AppResult<DailyScheduleState> {
+        let is_enabled = self.with_data_read(|guard| guard.daily_schedule.enabled);
+        if !is_enabled {
+            return Err(AppError::InvalidTransition(
+                "Cannot skip a disabled daily schedule".into(),
+            ));
+        }
+        let (synced_schedule, runtime_state) = self.timer.skip_daily_schedule_today();
+        self.with_data_mut(|guard| {
+            guard.daily_schedule = synced_schedule;
+        });
+        let updated = self.persist_latest_app_data()?;
+        let _ = app.emit("app:data-updated", &updated);
+        Ok(runtime_state)
+    }
+
     pub fn record_floating_position(&self, x: i32, y: i32) {
         self.floating_pos_x.store(x, Ordering::Release);
         self.floating_pos_y.store(y, Ordering::Release);
@@ -743,8 +973,8 @@ impl AppState {
     pub fn save_current_state_on_exit(&self) {
         self.audio.stop();
         self.audio.shutdown();
-        let session = self.timer.current_session();
-        let _ = self.persistence.save_session(&session);
+        let (session, epoch) = self.timer.current_session_with_epoch();
+        let _ = self.persist_session_if_current(&session, epoch);
         let _ = self.persist_latest_app_data();
     }
 

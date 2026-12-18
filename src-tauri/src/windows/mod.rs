@@ -9,7 +9,9 @@ pub const FLOATING_WINDOW_LABEL: &str = "floating";
 pub fn push_timer_state_to_window<R: Runtime>(app: &AppHandle<R>, label: &str) {
     if let Some(state) = app.try_state::<AppState>() {
         let snapshot = state.timer.snapshot();
+        let schedule_state = state.timer.schedule_state();
         let _ = app.emit_to(label, "timer:state", &snapshot);
+        let _ = app.emit_to(label, "schedule:state", &schedule_state);
     }
 }
 

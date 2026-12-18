@@ -76,3 +76,39 @@ export function formatReminderClockTime(epochMs: number | null): string | null {
     minute: "2-digit",
   }).format(new Date(epochMs));
 }
+
+/**
+ * Formats minutes since local midnight (0..1439) to HTML `<input type="time">` `HH:MM`.
+ */
+export function minutesToTimeInputValue(minutesOfDay: number): string {
+  const clamped = Math.max(0, Math.min(24 * 60 - 1, Math.floor(minutesOfDay)));
+  const hh = String(Math.floor(clamped / 60)).padStart(2, "0");
+  const mm = String(clamped % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+/**
+ * Parses `HH:MM` `<input type="time">` string into minutes since midnight, or `null` if invalid.
+ */
+export function timeInputValueToMinutes(value: string): number | null {
+  const match = /^(\d{2}):(\d{2})$/.exec(value.trim());
+  if (!match) return null;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  if (Number.isNaN(hh) || Number.isNaN(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return null;
+  }
+  return hh * 60 + mm;
+}
+
+/**
+ * Formats minutes since local midnight as human local clock time (e.g. `10:00 AM`).
+ */
+export function formatMinutesOfDayClock(minutesOfDay: number): string {
+  const clamped = Math.max(0, Math.min(24 * 60 - 1, Math.floor(minutesOfDay)));
+  const date = new Date(2000, 0, 1, Math.floor(clamped / 60), clamped % 60, 0, 0);
+  return new Intl.DateTimeFormat(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(date);
+}
